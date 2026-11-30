@@ -24,6 +24,13 @@ import argparse, json, os, shutil, socket, struct, subprocess, sys, time, zlib
 
 FB_BASE, FB_W, FB_H = 0x9c000000, 1080, 2400
 FB_STRIDE = FB_W * 4
+# NOKIAXNU (DRG, Nokia 6.1 Plus) payloads: the shim's FB (shim/board.h): 1080x2280 at 0x9d400000
+BOARD_FB = {b'SWEETXNU': (0x9c000000, 2400), b'NOKIAXNU': (0x9d400000, 2280)}
+
+
+def set_board(payload):
+    global FB_BASE, FB_H
+    FB_BASE, FB_H = BOARD_FB[payload[:8]]
 PAGE = 0x4000
 STUB_PA = 0x40200000	# above the dtb QEMU places at RAM base
 BOOT_LINE_LENGTH = 608
@@ -77,7 +84,7 @@ def check_kernel_tools(kernel_path):
 def build_image(payload):
     """Return (phys_base, ram_image, boot_args_pa, entry_pa)."""
     magic, ver, nsegs = struct.unpack_from('<8sII', payload, 0)
-    assert magic == b'SWEETXNU' and ver == 1, 'not a SWEETXNU v1 payload'
+    assert magic in BOARD_FB and ver == 1, 'not a SWEETXNU/NOKIAXNU v1 payload'
     virt_base, entry_va, adt_off, adt_size, kernel_end, phys_base, mem_size = \
         struct.unpack_from('<7Q', payload, 0x10)
     cmdline = payload[0x48:0x48 + BOOT_LINE_LENGTH]
@@ -150,7 +157,7 @@ def decode_screen(raw, font):
 
 
 def screen_result(screen, unknown):
-    if 'panic(cpu ' in screen or 'SWEET EARLY PANIC:' in screen:
+    if 'panic(cpu ' in screen or 'SWEET EARLY PANIC:' in screen or 'DRG EARLY PANIC:' in screen:
         status = 'panic'
     elif unknown:
         status = 'incomplete_decode'
@@ -251,6 +258,7 @@ def main():
         return 1
 
     payload = open(a.payload, 'rb').read()
+    set_board(payload)
     font = None
     if a.kernel:
         symbols = subprocess.check_output(['llvm-nm', '--defined-only', a.kernel], text=True)

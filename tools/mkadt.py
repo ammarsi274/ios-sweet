@@ -119,7 +119,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
     mem_size -= PANIC_LOG_SIZE
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
-    if drg:
+    if drg and not qemu:
         gicr = DRG_GICR
     fb, fb_size, fb_h = (DRG_FB, DRG_FB_SIZE, DRG_FB_H) if drg else (FB, FB_SIZE, FB_H)
     shim_name = 'drg-shim' if drg else 'sweet-shim'
@@ -182,7 +182,8 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
     # the core the shim hands the boot to.
     cpu_nodes = []
     for core in range(1 if qemu else 4 if drg else 8):
-        mpidr = DRG_GOLD_MPIDRS[core] if drg else core << 8
+        # --qemu: QEMU virt's single CPU has MPIDR 0 (else ml_get_cpu_number() = -1 -> assertion)
+        mpidr = 0 if qemu else DRG_GOLD_MPIDRS[core] if drg else core << 8
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),

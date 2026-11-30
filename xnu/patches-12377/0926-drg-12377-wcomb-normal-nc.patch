@@ -1,0 +1,32 @@
+xnu-12377 port: NEW: DRG keeps write-combine = Normal non-cacheable outside the reported DRAM (iOS 27 boot #2 panic: dc zva on the Device-GRE-mapped panic log)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index ed100a87422fda7b76f0f71db1f55636013145e8..37ff3a96defd71d6c487124f25145b8494b44ee8 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1943,7 +1943,12 @@ pmap_map_bd_with_options(
+ 
+ 	switch (options & PMAP_MAP_BD_MASK) {
+ 	case PMAP_MAP_BD_WCOMB:
++#if defined(ARM64_BOARD_CONFIG_DRG)
++		/* DRG: Normal-NC for all, as xnu-8796 (panic log and framebuffer lie outside the reported DRAM) */
++		if (true) {
++#else
+ 		if (is_dram_addr(start)) {
++#endif
+ 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -6029,7 +6034,12 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
++#if defined(ARM64_BOARD_CONFIG_DRG)
++		/* DRG: Normal-NC for all, as xnu-8796 (panic log and framebuffer lie outside the reported DRAM) */
++		if (true) {
++#else
+ 		if (is_dram_addr(pa)) {
++#endif
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
