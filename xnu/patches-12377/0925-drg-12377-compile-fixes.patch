@@ -1,4 +1,4 @@
-xnu-12377 port: NEW: CI run 46369688394 compile errors: DRG.h MPIDR core-type fields for apple_arm64_cpu.h; sleh ml_interrupt_masked_debug_*; vm_map_xnu.h / vm_kern_xnu.h / vm_shared_region_xnu.h / vm_map_internal.h includes; crash log fault region via vm_map_region_recurse_64
+xnu-12377 port: NEW: CI runs 46369688394/46373311944: DRG.h MPIDR core-type fields for apple_arm64_cpu.h; sleh ml_interrupt_masked_debug_*; vm_map_xnu.h / vm_kern_xnu.h / vm_shared_region_xnu.h / vm_map_internal.h includes; crash log fault region via vm_map_region_recurse_64; empty amcc_rorgn_ppl_amcc.c / amcc_rorgn_pv_ctrr.c (listed for nos_arm_asm, closed source)
 
 diff --git a/bsd/dev/drg_usb.c b/bsd/dev/drg_usb.c
 index 18c03f54903c3e238a85d807e6da17333bcbd46e..3abfa667d06479be2f1d16ef0e5245d71b45aae7 100644
@@ -12,6 +12,36 @@ index 18c03f54903c3e238a85d807e6da17333bcbd46e..3abfa667d06479be2f1d16ef0e5245d7
  #include <pexpert/pexpert.h>
  #include <kern/locks.h>
  #include <sys/kpi_mbuf.h>
+diff --git a/osfmk/arm64/amcc_rorgn_ppl_amcc.c b/osfmk/arm64/amcc_rorgn_ppl_amcc.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e4cb418ad37fb527061c07241e9eb2613ce09ad
+--- /dev/null
++++ b/osfmk/arm64/amcc_rorgn_ppl_amcc.c
+@@ -0,0 +1,9 @@
++/*
++ * drg: files.arm64 builds this for nos_arm_asm, but the source only ships
++ * in Apple's closed per-SoC library. It implements the AMCC read-only region
++ * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller
++ * hardware; nothing references it on DRG (no KERNEL_INTEGRITY_KTRR/CTRR).
++ */
++#include <stdint.h>
++
++static const uint8_t drg_no_amcc_rorgn_ppl_amcc __attribute__((unused)) = 0;
+diff --git a/osfmk/arm64/amcc_rorgn_pv_ctrr.c b/osfmk/arm64/amcc_rorgn_pv_ctrr.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..680b729993c1d642c27f23e26e452193be023bcf
+--- /dev/null
++++ b/osfmk/arm64/amcc_rorgn_pv_ctrr.c
+@@ -0,0 +1,9 @@
++/*
++ * drg: files.arm64 builds this for nos_arm_asm, but the source only ships
++ * in Apple's closed per-SoC library. It implements the AMCC read-only region
++ * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller
++ * hardware; nothing references it on DRG (no KERNEL_INTEGRITY_KTRR/CTRR).
++ */
++#include <stdint.h>
++
++static const uint8_t drg_no_amcc_rorgn_pv_ctrr __attribute__((unused)) = 0;
 diff --git a/osfmk/arm64/drg_lse_emul.c b/osfmk/arm64/drg_lse_emul.c
 index 88783d17e25b6f2cafbc2ce0cf58d87494c83b90..5fa8db81a880d34559afd1fa03d0621b0b4b4e94 100755
 --- a/osfmk/arm64/drg_lse_emul.c
