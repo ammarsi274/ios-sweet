@@ -151,11 +151,18 @@ jobs:
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           mkdir -p sdk-kernel-platform
           cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
+          # 26.x builds take the private platform headers (TrustCache, CoreEntitlements, ...) from the KDK
+          for k in /Library/Developer/KDKs/*.kdk; do
+            [ -d "$k/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" ] || continue
+            mkdir -p kdk-kernel-platform
+            cp -R "$k/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" kdk-kernel-platform/
+          done
+          mkdir -p kdk-kernel-platform
           tar czf buildtree.tgz \
             --exclude='*.o' --exclude='*.cpo' --exclude='*.a' --exclude='*.dSYM' --exclude='*.unstripped' \
             --exclude='kernel.development.*' --exclude='.git' \
             -C dxb build/xnu.obj fakeroot/usr/local/include xnu \
-            -C "$GITHUB_WORKSPACE" sdk-kernel-platform
+            -C "$GITHUB_WORKSPACE" sdk-kernel-platform kdk-kernel-platform
           ls -la buildtree.tgz
 
       - uses: actions/upload-artifact@v4

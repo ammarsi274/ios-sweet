@@ -1,0 +1,114 @@
+xnu-12377 port: NEW: CI run 46369688394 compile errors: DRG.h MPIDR core-type fields for apple_arm64_cpu.h; sleh ml_interrupt_masked_debug_*; vm_map_xnu.h / vm_kern_xnu.h / vm_shared_region_xnu.h / vm_map_internal.h includes; crash log fault region via vm_map_region_recurse_64
+
+diff --git a/bsd/dev/drg_usb.c b/bsd/dev/drg_usb.c
+index 18c03f54903c3e238a85d807e6da17333bcbd46e..3abfa667d06479be2f1d16ef0e5245d71b45aae7 100644
+--- a/bsd/dev/drg_usb.c
++++ b/bsd/dev/drg_usb.c
+@@ -20,6 +20,7 @@
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/locks.h>
+ #include <sys/kpi_mbuf.h>
+diff --git a/osfmk/arm64/drg_lse_emul.c b/osfmk/arm64/drg_lse_emul.c
+index 88783d17e25b6f2cafbc2ce0cf58d87494c83b90..5fa8db81a880d34559afd1fa03d0621b0b4b4e94 100755
+--- a/osfmk/arm64/drg_lse_emul.c
++++ b/osfmk/arm64/drg_lse_emul.c
+@@ -217,6 +217,7 @@ drg_lse_run(const struct drg_lse_insn *d, struct drg_lse_regs *r, uint64_t addr)
+ #include <mach/arm/thread_status.h>
+ #include <os/overflow.h>
+ #include <vm/vm_map.h>
++#include <vm/vm_map_xnu.h>
+ #include <arm64/drg_lse_emul.h>
+ 
+ static const char *const drg_lse_names[] = {
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 4a1bb71f1eaf67fc0026fd7f4456f13a7a94ba33..57fea0db09b5e1ab4b9fc6e35262b60a497e4860 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3051,9 +3051,9 @@ sleh_irq(arm_saved_state_t *state)
+ 	if (intid == drg_vtimer_intid) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+-		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
++		ml_interrupt_masked_debug_start(rtclock_intr, DBG_INTR_TYPE_TIMER);
+ 		rtclock_intr(TRUE);
+-		INTERRUPT_MASKED_DEBUG_END();
++		ml_interrupt_masked_debug_end();
+ 		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index bf7aef2ed8317be9dc3ca7318db65b7dd51e8287..edf4981a395467761ba547e0ff88c7709ba86beb 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -961,7 +961,8 @@ exception_triage(
+ }
+ 
+ #if defined(ARM64_BOARD_CONFIG_DRG)
+-#include <vm/vm_shared_region.h>
++#include <vm/vm_shared_region_xnu.h>
++#include <vm/vm_map_internal.h>
+ #include <arm/thread.h>
+ 
+ /*
+@@ -1016,21 +1017,21 @@ drg_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcod
+ 	if (sig == 11 || sig == 10) {
+ 		/* Which mapping the faulting address is in, or which two it falls between. */
+ 		uint64_t far = (uint64_t)saved_state64(ss)->far;
+-		vm_map_t map = current_map();
+-		vm_map_entry_t entry;
+-		vm_map_lock_read(map);
+-		bool inside = vm_map_lookup_entry(map, (vm_map_offset_t)far, &entry);
+-		for (int i = 0; i < 2 && entry != vm_map_to_entry(map); i++) {
++		vm_map_offset_t raddr = (vm_map_offset_t)far;
++		vm_map_size_t rsize = 0;
++		natural_t depth = 8;
++		vm_region_submap_info_data_64_t info;
++		mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++		/* the region holding far, or the first one above it */
++		if (vm_map_region_recurse_64(current_map(), &raddr, &rsize, &depth,
++		    (vm_region_submap_info_64_t)&info, &count) == KERN_SUCCESS) {
+ 			printf("CRASH %s map%s 0x%llx-0x%llx prot %d/%d tag %d\n", name,
+-			    inside && i == 0 ? " (far inside)" : (i == 0 ? " before far" : " after far"),
+-			    (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, entry->protection,
+-			    entry->max_protection, (int)VME_ALIAS(entry));
+-			if (inside) {
+-				break;
+-			}
+-			entry = entry->vme_next;
++			    raddr <= far ? " (far inside)" : " after far",
++			    (uint64_t)raddr, (uint64_t)(raddr + rsize), info.protection,
++			    info.max_protection, (int)info.user_tag);
++		} else {
++			printf("CRASH %s map: nothing at or above far\n", name);
+ 		}
+-		vm_map_unlock_read(map);
+ 	}
+ 	if (sig == 6 || sig == 5) {
+ 		drg_crash_strings(name);
+diff --git a/pexpert/pexpert/arm64/DRG.h b/pexpert/pexpert/arm64/DRG.h
+index 1b41ff1aef97ad469aacd39823571bcc00c84120..d888c419e9ef88d53f3dcc253b92211afe492b4c 100644
+--- a/pexpert/pexpert/arm64/DRG.h
++++ b/pexpert/pexpert/arm64/DRG.h
+@@ -38,6 +38,18 @@
+ 
+ #define HAS_GIC_V3                1
+ 
++/*
++ * apple_arm64_cpu.h (included by pcb.c and machine_routines_common.c in
++ * xnu-12377) decodes Apple's MPIDR core-type field. Kryo 260 has Aff2 = 0
++ * there, which reads as E_CORE; nothing on DRG depends on it.
++ */
++#define MPIDR_CORETYPE_SHIFT      (16)
++#define MPIDR_CORETYPE_WIDTH      (3)
++#define MPIDR_CORETYPE_MASK       ((1ULL << MPIDR_CORETYPE_WIDTH) - 1)
++#define MPIDR_CORETYPE_ACC_E      (0ULL)
++#define MPIDR_CORETYPE_ACC_P      (1ULL)
++#define MPIDR_CORETYPE_ACC_M      (4ULL)
++
+ #ifndef ASSEMBLER
+ #define PLATFORM_PANIC_LOG_DISABLED
+ #endif /* ! ASSEMBLER */

@@ -24,8 +24,11 @@ from collections import Counter
 
 CI_DXB = os.environ.get('XNU_CC_DXB', '/Users/runner/work/ios-sweet/ios-sweet/dxb')
 CI_SDK_PLATFORM = re.compile(r'/Applications/Xcode[^ ]*?\.sdk/+System/Library/Frameworks/Kernel\.framework/Versions/A/PrivateHeaders/platform')
+# xnu-12377 (macOS 26.x) builds: private platform headers come from the KDK (packaged as kdk-kernel-platform)
+CI_KDK_PLATFORM = re.compile(r'/Library/Developer/KDKs/[^/ ]*\.kdk/+System/Library/Frameworks/Kernel\.framework/Versions/A/PrivateHeaders/platform')
 CLANG = os.environ.get('XNU_CC_CLANG', os.path.expanduser('~/swift/usr/bin/clang'))
-DROP = {'-c', '-g', '-MD', '-MMD'}
+DROP = {'-c', '-g', '-MD', '-MMD',
+        '-mno-implicit-sme'}    # Apple clang only (Xcode 26, xnu-12377 builds)
 DROP_WITH_ARG = {'-MF', '-MT', '-o', '-arch'}
 COMPONENTS = ('osfmk', 'bsd', 'iokit', 'libkern', 'pexpert', 'security', 'san', 'libsa')
 
@@ -110,6 +113,7 @@ def run(item, bt, cdirs):
             skip = True
             continue
         a = CI_SDK_PLATFORM.sub(os.path.join(bt, 'sdk-kernel-platform/platform'), a)
+        a = CI_KDK_PLATFORM.sub(os.path.join(bt, 'kdk-kernel-platform/platform'), a)
         new.append(a.replace(CI_DXB, bt))
     new += os.environ.get('XNU_CC_POST', '').split()
     comp = next((c for c in COMPONENTS if f'/xnu/{c}/' in src), None) or \
