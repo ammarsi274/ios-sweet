@@ -46,3 +46,20 @@ User: "go for 27, we will apply fixes and patches gradually, otherwise 26.5".
   hashes, 0 mismatched. Patched copy: 227,536 mismatched before, all rewritten, 0 after (3 min). The CodeDirectory
   hashes (cdhash) changed, so Apple's CMS signature no longer verifies: our kernel must accept the cache by its
   page hashes (milestone 3).
+- **Milestone 2 step 1, LSE census (tools/ios27/lse_census.c):** 1,092,517 sites in 950 images. ldadd w 359,774 +
+  x 507,325 (79 %); cas 46,880 (b 17,382 h 56 w 3,508 x 25,934); swp 7,910; casp 2,667; ldclr 1,268; ldset 1,249;
+  ldeor 121; smax/smin/umax/umin 92; st<op> aliases 66. Ordering: none 486,183, release 67,241, acquire 179,989,
+  acq+rel 356,437. Top: WebCore 191,168, WebKit 82,866, Recon3D 63,520, libusd_ms 58,439, AppleCV3D 53,778,
+  JavaScriptCore 48,072. Hot runtime: libobjc 546, libdispatch 725, libsystem_malloc 519, libsystem_pthread 101,
+  libsystem_platform 87, libswiftCore 1,069, CoreFoundation 301, libsystem_kernel 30, libc++ 187, QuartzCore 2,809,
+  UIKitCore 88, Foundation 407, dyld 51 (~6,900 in these 13).
+  Design: tier 1 = kernel LSE emulation (port of 0902) for every site (correct, slow); tier 2 = stub-island rewrite of
+  the hot runtime libraries; kernel counts traps per PC so newly hot sites get rewritten next.
+- **Milestone 2 step 2 (tools/ios27/lse_regs.c, text_padding.py):** conservative forward scan at the 6,920 hot
+  sites: >=3 dead scratch registers 787, 2: 164, 1: 349, 0: 5,620 (81 %); flags dead 4,452 (64 %). __TEXT padding in
+  all 13 hot images: 0 bytes (segments packed). Cache address range 0x180000000-0x2de1d4000: 103 mappings, 79
+  executable (4,589,273,088 B), 41 gaps totalling 463 MB (largest 106 MiB). Every hot site is within 62.6 MiB of a
+  >= 1 MiB gap (b reaches +-128 MiB): 0 out of range.
+  Design: kernel maps island pages into shared-region gaps (fixed offset from the cache, slid with it); site -> b stub;
+  stub saves scratch regs below sp (kernel signal red zone raised to 256 B), saves NZCV when live, ldaxr/stlxr loop,
+  restores, b back. All other sites: kernel emulation + per-PC trap counters.
