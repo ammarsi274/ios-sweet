@@ -41,3 +41,8 @@ User: "go for 27, we will apply fixes and patches gradually, otherwise 26.5".
   kernel-source gap (its kernel is the xnu-12377 family).
 - Not yet compared: Mach traps, MIG subsystems, IOKit user-client ABIs the iOS 27 userland expects from our drivers
   (IOSurface, IOMobileFramebuffer, HID, ...).
+- **Milestone 1b (2026-11-29):** tools/ios27/cs_rehash.py parses each cache file's embedded signature (header
+  0x28/0x30 -> SuperBlob 0xfade0cc0 -> CodeDirectory 0xfade0c02). Proof on the original: 81 files, 448,721 page
+  hashes, 0 mismatched. Patched copy: 227,536 mismatched before, all rewritten, 0 after (3 min). The CodeDirectory
+  hashes (cdhash) changed, so Apple's CMS signature no longer verifies: our kernel must accept the cache by its
+  page hashes (milestone 3).

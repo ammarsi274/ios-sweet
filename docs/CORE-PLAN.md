@@ -1,7 +1,7 @@
 # CORE PLAN: iOS 27 on the Nokia 6.1 Plus (DRG)
 
 The master plan for the whole port. Keep this file in the project folder and update it at every milestone.
-Last update: 2026-11-29.
+Last update: 2026-11-29 (milestone 1b done).
 
 ```
  Goal:  iOS 27 (iPhone 11 userland, build 24B156) running smoothly on the Nokia 6.1 Plus:
@@ -27,8 +27,8 @@ In the chat this is an inline visual (chart/diagram widget); for a milestone it 
 |---|---|---|---|
 | F | Feasibility of iOS 27 | **done** 2026-11-29 | GL path still in CoreAnimation; 35.4 M v8.0-illegal instructions; 10 new syscalls |
 | 1 | Pointer-authentication rewrite of the shared cache | **done** (offline) | 34,253,401 words rewritten; census 0; 0 words changed outside code |
-| 1b | Code-signature page hashes of the rewritten cache | next | recompute CodeDirectory hashes, or kernel skips the check |
-| 2 | Newer atomics (LSE, 1.09 M sites) and rare classes | planned | rewrite to LL/SC via stub islands; hot-path list |
+| 1b | Code-signature page hashes of the rewritten cache | **done** 2026-11-29 | parser proven on the original (448,721 hashes, 0 mismatched); 227,536 rewritten in the copy, 0 mismatched after; Apple's CMS no longer matches -> kernel (3) accepts the cache by its page hashes |
+| 2 | Newer atomics (LSE, 1.09 M sites) and rare classes | **next** | rewrite to LL/SC via stub islands; hot-path list |
 | 3 | Kernel: DRG series from xnu-8796 to xnu-12377 + iOS 27 deltas | planned | boots to launchd with the iOS 27 root |
 | 4 | Root image for iOS 27 (patched cache, our libraries) | planned | first iOS 27 boot, logs pulled |
 | 5 | Display + touch + charging on iOS 27 | planned | lock screen visible (screen thumbnail in log) |
@@ -43,7 +43,7 @@ In the chat this is an inline visual (chart/diagram widget); for a milestone it 
 ```mermaid
 flowchart LR
   F[Feasibility done] --> M1[1 PAC rewrite done]
-  M1 --> M1b[1b code signature]
+  M1 --> M1b[1b code signature done]
   M1b --> M2[2 atomics]
   M2 --> M4[4 iOS 27 root]
   K[3 kernel xnu-12377 + deltas] --> M4
