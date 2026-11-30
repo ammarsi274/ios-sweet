@@ -1,0 +1,245 @@
+xnu-12377 port: NEW: arm64e exec on ARMv8.0, unsigned auth rebases (slide v3/v5), 256-byte signal red zone, iOS 27 syscall slots -> enosys (logged once per number), per-PC LSE trap counters
+
+diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+index 58769e07a30019937e4d95cfc2508b5895831791..556dca326d0056f3a6e96fbf7010fd430121e66d 100644
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -91,6 +91,16 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+ 				return 9;
++#if defined(ARM64_BOARD_CONFIG_DRG)
++			case CPU_SUBTYPE_ARM64E:
++				/*
++				 * iOS 27 ships arm64e only. Its PAC instructions are rewritten
++				 * offline (tools/ios27/pac_rewrite.c) and its pointers are not
++				 * signed (vm_shared_region.c); the plain arm64 slice of a fat
++				 * file stays preferred.
++				 */
++				return 8;
++#endif /* ARM64_BOARD_CONFIG_DRG */
+ 			}
+ 			break;
+ 
+diff --git a/bsd/dev/arm/unix_signal.c b/bsd/dev/arm/unix_signal.c
+index 5ce87bea0e3384f5f9691aa4c42a1a762da49914..6bcbeff66a9fcb39f50b9fd7ed63ee05a0304221 100644
+--- a/bsd/dev/arm/unix_signal.c
++++ b/bsd/dev/arm/unix_signal.c
+@@ -61,8 +61,13 @@ typedef struct mcontext64 mcontext64_t;
+ #define UC_FLAVOR_SIZE64 ((ARM_THREAD_STATE64_COUNT + ARM_EXCEPTION_STATE64_COUNT + ARM_NEON_STATE64_COUNT) * sizeof(int))
+ 
+ #if __arm64__
++#if defined(ARM64_BOARD_CONFIG_DRG)
++/* tools/ios27/lse_stub.h: the LSE stubs in the cache save scratch registers at [sp-160, sp-136) */
++#define C_64_REDZONE_LEN        256
++#else
+ #define C_64_REDZONE_LEN        128
+ #endif
++#endif
+ 
+ #define TRUNC_TO_16_BYTES(addr) (addr & ~0xf)
+ 
+diff --git a/bsd/kern/subr_xxx.c b/bsd/kern/subr_xxx.c
+index e62c6a4f1816fcc9c585eec8e4f150b740037f0c..9a4d9797bd74974f0276752a252d2c664c0aa4c0 100644
+--- a/bsd/kern/subr_xxx.c
++++ b/bsd/kern/subr_xxx.c
+@@ -71,6 +71,10 @@
+ #include <sys/sysproto.h>
+ 
+ #include <sys/signalvar.h>              /* for psignal() */
++#if defined(ARM64_BOARD_CONFIG_DRG)
++#include <sys/user.h>                   /* uthread syscall_code */
++#include <machine/atomic.h>
++#endif
+ #include <kern/debug.h>
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -119,9 +123,27 @@ enoioctl(void)
+  * This is used for an otherwise-reasonable operation
+  * that is not supported by the current system binary.
+  */
++#if defined(ARM64_BOARD_CONFIG_DRG)
++/*
++ * DRG: also the slots of the system calls iOS 27's kernel (xnu-13432) has and
++ * xnu-12377 lacks (148 149 214 246 247 249 352 558 559, from
++ * tools/ios27/sysent_compare.py). Each number is logged once with its caller;
++ * implement the ones the log shows.
++ */
++static uint64_t drg_enosys_seen[(600 + 63) / 64];
++#endif /* ARM64_BOARD_CONFIG_DRG */
++
+ int
+ enosys(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_DRG)
++	unsigned code = current_uthread()->syscall_code;
++	uint64_t bit = 1ULL << (code % 64);
++	if (code < 600 && !(os_atomic_or_orig(&drg_enosys_seen[code / 64], bit, relaxed) & bit)) {
++		proc_t p = current_proc();
++		printf("DRG: syscall %u -> ENOSYS (pid %d %s)\n", code, proc_pid(p), proc_best_name(p));
++	}
++#endif /* ARM64_BOARD_CONFIG_DRG */
+ 	return ENOSYS;
+ }
+ 
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+index 6819fb6228699c2376d8e7b6789f6b5893c3c442..17411c5d4bc7f964067bdb305ae7d1ea308ae212 100644
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -229,8 +229,16 @@
+ 145	AUE_NULL	ALL	{ int nosys(void); }   { old setrlimit }
+ 146	AUE_NULL	ALL	{ int nosys(void); }   { old killpg }
+ 147	AUE_SETSID	ALL	{ int setsid(void); }
++#if defined(ARM64_BOARD_CONFIG_DRG)
++148	AUE_NULL	ALL	{ int enosys(void); }
++#else
+ 148	AUE_NULL	ALL	{ int nosys(void); }   { old setquota }
++#endif
++#if defined(ARM64_BOARD_CONFIG_DRG)
++149	AUE_NULL	ALL	{ int enosys(void); }
++#else
+ 149	AUE_NULL	ALL	{ int nosys(void); }   { old qquota }
++#endif
+ 150	AUE_NULL	ALL	{ int nosys(void); }   { old getsockname }
+ 151	AUE_GETPGID	ALL	{ int getpgid(pid_t pid); }
+ 152	AUE_SETPRIVEXEC	ALL	{ int setprivexec(int flag); }
+@@ -309,7 +317,11 @@
+ 212	AUE_NULL	ALL	{ int nosys(void); } { old ATgetrsp }
+ 213	AUE_NULL	ALL	{ int nosys(void); } 	{ Reserved for AppleTalk }
+ 
++#if defined(ARM64_BOARD_CONFIG_DRG)
++214	AUE_NULL	ALL	{ int enosys(void); }
++#else
+ 214	AUE_NULL	ALL	{ int nosys(void); }
++#endif
+ 215	AUE_NULL	ALL	{ int nosys(void); }
+ 
+ ; System Calls 216 - 230 are reserved for calls to support HFS/HFS Plus
+@@ -351,8 +363,16 @@
+ 243	AUE_INITGROUPS	ALL	{ int initgroups(u_int gidsetsize, gid_t *gidset, int gmuid) NO_SYSCALL_STUB; }
+ 244	AUE_POSIX_SPAWN	ALL	{ int posix_spawn(pid_t *pid, const char *path, const struct _posix_spawn_args_desc *adesc, char **argv, char **envp) NO_SYSCALL_STUB; }
+ 245	AUE_FFSCTL	ALL	{ int ffsctl(int fd, u_long cmd, caddr_t data, u_int options); }
++#if defined(ARM64_BOARD_CONFIG_DRG)
++246	AUE_NULL	ALL	{ int enosys(void); }
++#else
+ 246	AUE_NULL	ALL	{ int nosys(void); }
++#endif
++#if defined(ARM64_BOARD_CONFIG_DRG)
++247	AUE_NULL	ALL	{ int enosys(void); }
++#else
+ 247	AUE_NULL	ALL	{ int nosys(void); } { old nfsclnt }
++#endif
+ 
+ #if NFSSERVER	/* XXX */
+ 248	AUE_FHOPEN	ALL	{ int fhopen(const struct fhandle *u_fhp, int flags); } 
+@@ -360,7 +380,11 @@
+ 248	AUE_NULL	ALL	{ int nosys(void); } 
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_DRG)
++249	AUE_NULL	ALL	{ int enosys(void); }
++#else
+ 249	AUE_NULL	ALL	{ int nosys(void); }
++#endif
+ 250	AUE_MINHERIT	ALL	{ int minherit(caddr_ut addr, size_ut len, int inherit); }
+ #if SYSV_SEM
+ 251	AUE_SEMSYS	ALL	{ int semsys(u_int which, int a2, int a3, int a4, int a5) NO_SYSCALL_STUB; }
+@@ -530,7 +554,11 @@
+ 349	AUE_NULL	ALL	{ int __pthread_fchdir(int fd); }
+ 350	AUE_AUDIT	ALL	{ int audit(void *record, int length); }
+ 351	AUE_AUDITON	ALL	{ int auditon(int cmd, void *data, int length); }
++#if defined(ARM64_BOARD_CONFIG_DRG)
++352	AUE_NULL	ALL	{ int enosys(void); }
++#else
+ 352	AUE_NULL	ALL	{ int nosys(void); }
++#endif
+ 353	AUE_GETAUID	ALL	{ int getauid(au_id_t *auid); }
+ 354	AUE_SETAUID	ALL	{ int setauid(au_id_t *auid); }
+ 355	AUE_NULL	ALL	{ int nosys(void); }	{ old getaudit }
+@@ -876,3 +904,10 @@
+ 556	AUE_NULL	ALL	{ int enosys(void); }
+ 557	AUE_NULL	ALL	{ int enosys(void); }
+ #endif /* CONFIG_COALITIONS */
++#if defined(ARM64_BOARD_CONFIG_DRG)
++558	AUE_NULL	ALL	{ int enosys(void); }
++559	AUE_NULL	ALL	{ int enosys(void); }
++#else
++558	AUE_NULL	ALL	{ int enosys(void); }
++559	AUE_NULL	ALL	{ int enosys(void); }
++#endif
+diff --git a/osfmk/arm64/drg_lse_emul.c b/osfmk/arm64/drg_lse_emul.c
+index 6271e6da05e680017e9c661b3e1deaa3c82ce295..88783d17e25b6f2cafbc2ce0cf58d87494c83b90 100755
+--- a/osfmk/arm64/drg_lse_emul.c
++++ b/osfmk/arm64/drg_lse_emul.c
+@@ -225,6 +225,39 @@ static const char *const drg_lse_names[] = {
+ 
+ static uint32_t drg_lse_count;
+ 
++/*
++ * Per-PC trap counters (lock-free, approximate): a user PC that keeps
++ * trapping is logged at 1024, 4096, 16384, ... traps so its site can join the
++ * stub islands (tools/ios27/lse_island.c). 1024 slots, open addressing.
++ */
++#define DRG_LSE_HOT_SLOTS 1024
++static struct {
++	uint64_t pc;
++	uint32_t count;
++} drg_lse_hot[DRG_LSE_HOT_SLOTS];
++
++static void
++drg_lse_count_pc(uint64_t pc, uint32_t instr)
++{
++	uint32_t h = (uint32_t)((pc >> 2) * 0x9e3779b1u) % DRG_LSE_HOT_SLOTS;
++	for (uint32_t i = 0; i < 16; i++, h = (h + 1) % DRG_LSE_HOT_SLOTS) {
++		uint64_t cur = os_atomic_load(&drg_lse_hot[h].pc, relaxed);
++		if (cur == 0 && !os_atomic_cmpxchg(&drg_lse_hot[h].pc, 0, pc, relaxed)) {
++			cur = os_atomic_load(&drg_lse_hot[h].pc, relaxed);
++		} else if (cur == 0) {
++			cur = pc;
++		}
++		if (cur != pc) {
++			continue;
++		}
++		uint32_t n = os_atomic_inc(&drg_lse_hot[h].count, relaxed);
++		if (n >= 1024 && (n & (n - 1)) == 0 && (__builtin_ctz(n) & 1) == 0) {
++			kprintf("DRG LSE hot: pc=0x%llx insn=0x%08x traps=%u\n", (unsigned long long)pc, instr, n);
++		}
++		return;
++	}
++}
++
+ static void
+ state_to_regs(const arm_saved_state_t *state, struct drg_lse_regs *r)
+ {
+@@ -293,6 +326,7 @@ drg_emulate_user_lse(arm_saved_state_t *state, uint32_t instr, user_addr_t *faul
+ 		break;
+ 	}
+ 	add_saved_state_pc(state, 4);
++	drg_lse_count_pc(get_saved_state_pc(state) - 4, instr);
+ 
+ 	uint32_t n = os_atomic_inc_orig(&drg_lse_count, relaxed);
+ 	if (n < 16) {
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 0b688296aed75ec523d005cf20f5bccae9d18e3c..e3dec7068afd077af2e570d682fc08cbc2da20bc 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#elif defined(ARM64_BOARD_CONFIG_DRG)
++			/* No pointer authentication on DRG: the cache's auth pointers are stored unsigned. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3564,6 +3567,9 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#elif defined(ARM64_BOARD_CONFIG_DRG)
++			/* No pointer authentication on DRG: the cache's auth pointers are stored unsigned. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists

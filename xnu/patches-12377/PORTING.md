@@ -111,3 +111,4 @@ Stage scripts pinned to the macos-265 release: libpthread-539.100.4, hfs-715.120
 | 0922-drg-touch-fingers | CLEAN |  |
 | 0923-drg-iosurface-row-align | CLEAN |  |
 | 0081-drg-12377-master-config | NEW | NEW: MASTER.arm64.drg rebuilt from xnu-12377 MacOSX (PPL-less nos_arm_*, no CPU counters); no closed KDK SoC lib for DRG |
+| 0924-drg-ios27-userland | NEW | NEW: arm64e exec on ARMv8.0, unsigned auth rebases (slide v3/v5), 256-byte signal red zone, iOS 27 syscall slots -> enosys (logged once per number), per-PC LSE trap counters |
