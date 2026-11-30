@@ -1,4 +1,4 @@
-xnu-12377 port: NEW: CI runs 46369688394/46373311944: DRG.h MPIDR core-type fields for apple_arm64_cpu.h; sleh ml_interrupt_masked_debug_*; vm_map_xnu.h / vm_kern_xnu.h / vm_shared_region_xnu.h / vm_map_internal.h includes; crash log fault region via vm_map_region_recurse_64; empty amcc_rorgn_ppl_amcc.c / amcc_rorgn_pv_ctrr.c (listed for nos_arm_asm, closed source)
+xnu-12377 port: NEW: CI runs 46369688394/46373311944/46375926131: DRG.h MPIDR core-type fields; sleh ml_interrupt_masked_debug_*; vm_*_xnu.h / vm_map_internal.h includes; crash log via vm_map_region_recurse_64; empty amcc_rorgn_ppl_amcc.c / amcc_rorgn_pv_ctrr.c; no Tightbeam for DRG (no arm64 slice); ml_device_is_prod_fused (closed SoC lib) returns TRUE
 
 diff --git a/bsd/dev/drg_usb.c b/bsd/dev/drg_usb.c
 index 18c03f54903c3e238a85d807e6da17333bcbd46e..3abfa667d06479be2f1d16ef0e5245d71b45aae7 100644
@@ -12,6 +12,21 @@ index 18c03f54903c3e238a85d807e6da17333bcbd46e..3abfa667d06479be2f1d16ef0e5245d7
  #include <pexpert/pexpert.h>
  #include <kern/locks.h>
  #include <sys/kpi_mbuf.h>
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index b1bdaa14309c58b8673f57bbf87cfd0cafd8cfcb..e34bd19cd1bf977a5c435e00c951892f69353f10 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -1194,7 +1194,9 @@ ifeq ($(EXCLAVES_ENABLED),1)
+ endif # !EXCLAVES_ENABLED
+ 
+ 
+-ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/platform/libTightbeam.a),)
++ifeq ($(CURRENT_MACHINE_CONFIG),DRG)
++# DRG: libTightbeam.a has no plain arm64 slice (x86_64, arm64e.kernel); exclaves are off
++else ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/platform/libTightbeam.a),)
+ XNU_CONFIG_TIGHTBEAM := 1
+ TIGHTBEAM_IN_SDK := 1
+ else ifneq ($(wildcard $(KDKROOT)/usr/local/lib/kernel/platform/libTightbeam.a),)
 diff --git a/osfmk/arm64/amcc_rorgn_ppl_amcc.c b/osfmk/arm64/amcc_rorgn_ppl_amcc.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..5e4cb418ad37fb527061c07241e9eb2613ce09ad
@@ -54,6 +69,28 @@ index 88783d17e25b6f2cafbc2ce0cf58d87494c83b90..5fa8db81a880d34559afd1fa03d0621b
  #include <arm64/drg_lse_emul.h>
  
  static const char *const drg_lse_names[] = {
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 5ef60c5edcc21a61ab362e0443f2de5ae99eecb0..6fed56ff29b2989a1249e5e063ab3629ac3738d3 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3437,3 +3437,17 @@ ml_unsafe_kernel_text(void)
+ 	return false;
+ }
+ #endif /* DEVELOPMENT || DEBUG || CONFIG_DTRACE || CONFIG_CSR_FROM_DT */
++
++#if defined(ARM64_BOARD_CONFIG_DRG)
++/*
++ * Apple SoCs take this from the closed per-SoC library (KDK lib<SOC>.os.*.a),
++ * which DRG does not link. Report a production-fused device, like the x86
++ * implementation (osfmk/i386/machine_routines.h): kern_mib.c then reports
++ * no engineering-sample fusing.
++ */
++boolean_t
++ml_device_is_prod_fused(void)
++{
++	return TRUE;
++}
++#endif /* ARM64_BOARD_CONFIG_DRG */
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index 4a1bb71f1eaf67fc0026fd7f4456f13a7a94ba33..57fea0db09b5e1ab4b9fc6e35262b60a497e4860 100644
 --- a/osfmk/arm64/sleh.c
@@ -119,6 +156,28 @@ index bf7aef2ed8317be9dc3ca7318db65b7dd51e8287..edf4981a395467761ba547e0ff88c770
  	}
  	if (sig == 6 || sig == 5) {
  		drg_crash_strings(name);
+diff --git a/osfmk/kern/exclaves.c b/osfmk/kern/exclaves.c
+index 6247d2982c455a027e25d1d206b9b4a6f7a843dd..be9b4a2a32ddc99ab98650c29de223d7ef9422dc 100644
+--- a/osfmk/kern/exclaves.c
++++ b/osfmk/kern/exclaves.c
+@@ -3328,7 +3328,7 @@ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, exclaves_requirement_startup);
+ 
+ #endif /* CONFIG_EXCLAVES */
+ 
+-#if __has_include(<Tightbeam/tightbeam.h>)
++#if __has_include(<Tightbeam/tightbeam.h>) && !defined(ARM64_BOARD_CONFIG_DRG)
+ 
+ #include <Tightbeam/tightbeam.h>
+ 
+@@ -3344,7 +3344,7 @@ tightbeam_startup(void)
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, tightbeam_startup);
+ 
+-#endif /* __has_include(<Tightbeam/tightbeam.h> */
++#endif /* __has_include(<Tightbeam/tightbeam.h> && !DRG */
+ 
+ #if CONFIG_EXCLAVES
+ __attribute__((noreturn))
 diff --git a/pexpert/pexpert/arm64/DRG.h b/pexpert/pexpert/arm64/DRG.h
 index 1b41ff1aef97ad469aacd39823571bcc00c84120..d888c419e9ef88d53f3dcc253b92211afe492b4c 100644
 --- a/pexpert/pexpert/arm64/DRG.h
