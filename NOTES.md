@@ -1,6 +1,15 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
+- **PAUSED 2026-11-30 18:05 UTC by the user ("we will do it at night").** Phone: userdata = root r1 (verified 32,768/32,768
+  chunks), boot_a = shim-drg-boot-ios27-2.img (256-byte seed), sits on the boot #2 panic. Boots #1/#2 in drg/BOOTLOG.md.
+  **Next: kernel CI with patch 0926** (pushed, commit 330cbe2): `gh workflow run xnu.yml -R ammarsi274/ios-sweet --ref
+  drg-port -f xnu=12377 -f board=drg` (run 46479126062 was cancelled while still queued). Then: verify the kernel
+  (SHA256SUMS, armv80 check, `grep -c ARM64_BOARD_CONFIG_DRG` n/a: check the pmap wcomb branch in the disassembly),
+  `tools/drg-make-boot27.sh KERNEL 3`, flash boot_a only (root unchanged) on the user's go-ahead.
+  0926 local check: pmap.c compiles (clang-21 + xnu-cc.py, KDK headers from run 5's xnu-buildtree in /root/drgcc/bt12377).
+  QEMU (cortex-a76, tools/qemu-sweet.py + mkadt.py --qemu) runs this kernel into IOKit matching; its own stop there is
+  DrgCPU "invalid topology" (QEMU MPIDR 0 vs 0x100: emulator-only). Scripts: F:\Nokia-HackiOs\scratch\qemu27\*.gdb.
 - **Milestone 4 built + verified offline (2026-11-30), NOT flashed/booted:** root r1 = WSL
   /root/ipsw/ios27-root-r1.img (32 GiB HFS+, 22,246 MiB used, sha256 f7555e19...; fsck OK except the usual
   "Volume header needs minor repair"); sparse /root/ipsw/ios27-root-r1.simg (22,585,744,228 B, a8a8c99a...,
