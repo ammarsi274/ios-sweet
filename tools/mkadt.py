@@ -71,9 +71,19 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 #   tools/remotezip.py URL DeviceTree.d22ap.im4p DIR
 #   ipsw img4 im4p extract DIR/Firmware/all_flash/DeviceTree.d22ap.im4p -o d22ap.adt
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
+# --ios27: the userland is the iPhone 11 (iPhone12,1 / N104AP) iOS 27.2.1 IPSW; its tree is
+# Firmware/all_flash/DeviceTree.n104ap.im4p (LZFSE payload), decoded to research/ipsw-27/n104ap.adt (2026-11-30).
+N104AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-27/n104ap.adt')
+# root identity (compatible[0..1], model, target-type, target-sub-type), as read from the real trees
+IDENTITY = {
+    D22AP_ADT: ('D22AP', 'iPhone10,3', 'D22', 'D22AP'),
+    N104AP_ADT: ('N104AP', 'iPhone12,1', 'N104', 'N104AP'),
+}
+PRODUCT_ADT = D22AP_ADT
 
 
-def d22ap_product(path=D22AP_ADT):
+def d22ap_product(path=None):
+    path = path or PRODUCT_ADT
     """/product properties of the real D22AP tree, without the syscfg
     placeholders iBoot would fill in (flag bit set) and the node bookkeeping."""
     if not os.path.exists(path):
@@ -284,12 +294,13 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
     # the platform expert matches.
     soc_compat = (cstr('nokia,drg') + cstr('qcom,sdm636') if drg
                   else cstr('xiaomi,sweet') + cstr('qcom,sm7150'))
+    hw_target, hw_model, target_type, target_sub = IDENTITY[PRODUCT_ADT]
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + soc_compat + cstr('AppleARM')),
-        ('model', cstr('iPhone10,3')),
-        ('target-type', cstr('D22')),
-        ('target-sub-type', cstr('D22AP')),
+        ('compatible', cstr(hw_target) + cstr(hw_model) + soc_compat + cstr('AppleARM')),
+        ('model', cstr(hw_model)),
+        ('target-type', cstr(target_type)),
+        ('target-sub-type', cstr(target_sub)),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
@@ -300,6 +311,10 @@ if __name__ == '__main__':
     board = sys.argv[sys.argv.index('--board') + 1] if '--board' in sys.argv else 'sweet'
     if board not in ('sweet', 'drg'):
         sys.exit(f'unknown board {board!r} (sweet, drg)')
+    if '--ios27' in sys.argv:
+        PRODUCT_ADT = N104AP_ADT
+        if not os.path.exists(PRODUCT_ADT):
+            sys.exit(f'{PRODUCT_ADT} missing: decode DeviceTree.n104ap.im4p from the iOS 27 IPSW')
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)

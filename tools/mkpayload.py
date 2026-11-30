@@ -160,7 +160,13 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, board='sweet'):
     adt_blob = open(adt_path, 'rb').read()
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
-    pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
+    # Trailing zero bytes of a segment are not stored: the loader (shim/loader.c) zero-fills each segment from
+    # its 8-byte-rounded file size up to vmsize, so the kernel in memory is the same. Needed since xnu-12377:
+    # ABL puts the ramdisk at 0x83400000 (boot log) and the eMMC DMA window starts at 0x84800000 (mkadt.py).
+    def trimmed(d):
+        d = bytes(d).rstrip(b'\0')
+        return d + b'\0' * (-len(d) & 7)
+    pieces = [(s['vmaddr'], s['vmsize'], trimmed(buf[s['fileoff']:s['fileoff'] + s['filesize']])) for s in segs]
     ramdisk = None
     if ramdisk_path:
         image = open(ramdisk_path, 'rb').read()
