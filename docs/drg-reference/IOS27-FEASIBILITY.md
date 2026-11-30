@@ -63,3 +63,11 @@ User: "go for 27, we will apply fixes and patches gradually, otherwise 26.5".
   Design: kernel maps island pages into shared-region gaps (fixed offset from the cache, slid with it); site -> b stub;
   stub saves scratch regs below sp (kernel signal red zone raised to 256 B), saves NZCV when live, ldaxr/stlxr loop,
   restores, b back. All other sites: kernel emulation + per-PC trap counters.
+- **Milestone 2 tier 2 done (2026-11-29):** tools/ios27/lse_stub.h (stub emitter), lse_stub_test.c (phone test),
+  lse_island.c + dsc_layout.py (patcher). Phone test in TWRP (Cortex-A73/A53, no `atomics` feature): 300,000 random
+  cases (every op/size/ordering/register mix, all other registers and NZCV checked) 0 failures; 8 threads x 200,000
+  ldaddal + 200,000 casal increments: counter 3,200,000 exact. Patched /root/dsc27p: 6,920 hot sites -> 5,932 b stub,
+  988 left to kernel emulation (casp/min/max), 0 out of range; 315,888 B of stubs in 6 islands
+  (/root/ios27/lse.islands: 0x1800c0000, 0x188168000, 0x1900ec000, 0x19813c000, 0x1b0150000, 0x240128000).
+  Checks: 5,932/5,932 site -> stub -> site+4 round trips; diff vs original 36,083,718 words, 0 outside code + signature
+  regions; signatures rehashed, 0 mismatched.
