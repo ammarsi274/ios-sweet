@@ -1,4 +1,4 @@
-xnu-12377 port: NEW: CI runs 46369688394/46373311944/46375926131: DRG.h MPIDR core-type fields; sleh ml_interrupt_masked_debug_*; vm_*_xnu.h / vm_map_internal.h includes; crash log via vm_map_region_recurse_64; empty amcc_rorgn_ppl_amcc.c / amcc_rorgn_pv_ctrr.c; no Tightbeam for DRG (no arm64 slice); ml_device_is_prod_fused (closed SoC lib) returns TRUE
+xnu-12377 port: NEW: CI runs 46369688394/46373311944/46375926131/46378185222: DRG.h MPIDR core-type fields; sleh ml_interrupt_masked_debug_*; vm_*_xnu.h / vm_map_internal.h includes; crash log via vm_map_region_recurse_64; empty amcc_rorgn_ppl_amcc.c / amcc_rorgn_pv_ctrr.c; no Tightbeam for DRG; ml_device_is_prod_fused returns TRUE; 30 Apple-SoC-only exports (IOMMU pmap, SPTM gen3 DART, IOUnifiedAddressTranslator) removed from Private.arm64.exports
 
 diff --git a/bsd/dev/drg_usb.c b/bsd/dev/drg_usb.c
 index 18c03f54903c3e238a85d807e6da17333bcbd46e..3abfa667d06479be2f1d16ef0e5245d71b45aae7 100644
@@ -12,6 +12,55 @@ index 18c03f54903c3e238a85d807e6da17333bcbd46e..3abfa667d06479be2f1d16ef0e5245d7
  #include <pexpert/pexpert.h>
  #include <kern/locks.h>
  #include <sys/kpi_mbuf.h>
+diff --git a/config/Private.arm64.exports b/config/Private.arm64.exports
+index 861fa57d8cb6bfbb683cf7f6538fab8c0f5e38b6..2eef47de09e79bb14c5b687869c26d23d8a6341a 100644
+--- a/config/Private.arm64.exports
++++ b/config/Private.arm64.exports
+@@ -90,35 +90,7 @@ _mach_bridge_recv_timestamps
+ _mach_bridge_init_timestamp
+ _mach_bridge_set_params
+ _vfs_resolver_result
+-_pmap_acquire_iommu_scratch_area
+-_pmap_alloc_iommu_page
+-_pmap_free_iommu_page
+-_pmap_create_aligned_buffer
+-_pmap_destroy_aligned_buffer
+-_pmap_ref_iommu_table
+-_pmap_register_iommu_mapping
+-_pmap_release_iommu_scratch_area
+-_pmap_unregister_iommu_mapping
+ _pmap_cache_attributes
+-_sptm_gen3dart_init
+-_sptm_gen3dart_map_table
+-_sptm_gen3dart_unmap_table
+-_sptm_gen3dart_map
+-_sptm_gen3dart_unmap
+-_sptm_gen3dart_powerdown
+-_sptm_gen3dart_powerup
+-_sptm_gen3dart_disable_translation
+-_sptm_gen3dart_enable_translation
+-_sptm_gen3dart_clear_err
+-_sptm_gen3dart_clear_perf_interrupts
+-_sptm_gen3dart_clear_all_interrupts
+-_sptm_gen3dart_disable_all_interrupts
+-_sptm_gen3dart_clear_exception
+-_sptm_gen3dart_query_tlb
+-_sptm_gen3dart_set_smmu_window
+-_sptm_gen3dart_read_smmu_stt_index
+-_sptm_gen3dart_clamp_tlimits
+-_sptm_gen3dart_test_translation
+ _ml_amcc_error_inject_register
+ _ml_dcs_error_inject_register
+ _ml_mem_fault_report_enable_register
+@@ -129,8 +101,6 @@ _register_additional_panic_data_buffer
+ _apply_func_phys
+ _Switch_context
+ _gT1Sz
+-__ZN26IOUnifiedAddressTranslator7getModeEv
+-__ZN26IOUnifiedAddressTranslator29getFirmwareAddressSpaceHandleEv
+ __ZN24IOBufferMemoryDescriptor18initWithGuardPagesEP4taskjy
+ __ZN24IOBufferMemoryDescriptor20inTaskWithGuardPagesEP4taskjy
+ __ZN27IOGuardPageMemoryDescriptor12initWithSizeEm
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
 index b1bdaa14309c58b8673f57bbf87cfd0cafd8cfcb..e34bd19cd1bf977a5c435e00c951892f69353f10 100644
 --- a/makedefs/MakeInc.def
