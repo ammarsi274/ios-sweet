@@ -1,6 +1,16 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
+- **Milestone 4 built + verified offline (2026-11-30), NOT flashed/booted:** root r1 = WSL
+  /root/ipsw/ios27-root-r1.img (32 GiB HFS+, 22,246 MiB used, sha256 f7555e19...; fsck OK except the usual
+  "Volume header needs minor repair"); sparse /root/ipsw/ios27-root-r1.simg (22,585,744,228 B, a8a8c99a...,
+  46,716 chunks). Built by tools/ios27/mkroot27.sh stage|image|verify (stage /root/r27/stage, 21 GB, regenerable).
+  Read back: 3,796 Mach-Os 0 to change / 475,415 page hashes 0 wrong; cache 164/164 identical to /root/dsc27p.
+  Boot image shim/out-drg/shim-drg-boot-ios27-1.img (05c06adc..., tools/drg-make-boot27.sh: xnu-12377 kernel
+  CI 46380903928, mkadt.py --ios27, #65 boot-args, payload ends 0x847d1610 < eMMC DMA 0x84800000).
+  **Next = first iOS 27 boot (needs the user's "Yes, flash and boot"):** flash r1 to userdata (full image, not a
+  diff: the phone holds iOS 16 r34), boot image to boot_a, live log (drgusb=2), then pull logs in TWRP.
+  Apple's launchd.plist kept unmodified (iOS 27 has launchd.plist.sig; how it is checked is still open).
 - **Milestone 3 built (not booted):** DRG kernel on xnu-12377.121.6 = `xnu/patches-12377` (104 patches + 3 stage
   scripts; PORTING.md says what changed per patch). CI: `gh workflow run xnu.yml --ref drg-port -f xnu=12377
   -f board=drg` (macos-26, Xcode 26.5, dxb MACOS_VERSION 26.5, KDK 25F71). Green run 46380903928:
