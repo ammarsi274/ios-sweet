@@ -372,6 +372,24 @@ static void diag_pixels(int after_sync)
 			nonblack += (p[0] | p[1] | p[2]) != 0;
 		}
 	LOG("%s; non-black %u of 1024 grid points\n", line, nonblack);
+	/*
+	 * What the display gets, as text (user 2026-11-26: "you have to pull it from the logs"): 36 x 39 cells of
+	 * 31 x 62 pixels, each the mean brightness of 4 x 4 samples in it, " .:-=+*#%@" from dark to bright.
+	 */
+	static const char ramp[] = " .:-=+*#%@";
+	for (int cy = 0; cy < 39; cy++) {
+		char row[40];
+		for (int cx = 0; cx < 36; cx++) {
+			unsigned sum = 0;
+			for (int k = 0; k < 16; k++) {
+				const uint8_t *p = va + (size_t)(cy * 62 + (k / 4) * 15 + 4) * bpr + (size_t)(cx * 31 + (k % 4) * 7 + 3) * 4;
+				sum += (unsigned)p[0] + p[1] + p[2];	/* B G R */
+			}
+			row[cx] = ramp[sum * 10 / (16 * 3 * 256)];
+		}
+		row[36] = 0;
+		LOG("thumb %u %02d |%s|\n", diag_frame, cy, row);
+	}
 }
 
 static void frame_end(void)
