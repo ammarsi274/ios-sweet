@@ -18,6 +18,9 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      xnu:
+        description: 8796 (iOS 16 era, xnu/patches + overlay) or 12377 (iOS 27 port, xnu/patches-12377, macOS 26.5, Xcode 26.5; drg only)
+        default: "8796"
   push:
     # drg-port builds the Nokia 6.1 Plus kernel (board drg, see env below)
     branches: [main, drg-port]
@@ -30,13 +33,15 @@ on:
       - ".github/workflows/xnu.yml"
 
 concurrency:
-  group: xnu-${{ github.ref }}-${{ inputs.board || (github.ref_name == 'drg-port' && 'drg' || 'sweet') }}
+  group: xnu-${{ github.ref }}-${{ inputs.board || (github.ref_name == 'drg-port' && 'drg' || 'sweet') }}-${{ inputs.xnu || '8796' }}
   cancel-in-progress: true
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
-  MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
+  # 12377 (only by dispatch): the iOS 27 port's kernel base, xnu-12377.121.6 = macOS 26.5
+  XNU: ${{ inputs.xnu || '8796' }}
+  MACOS_VERSION: ${{ inputs.xnu == '12377' && '26.5' || inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   # dispatch: the board input; push: drg on the drg-port branch, sweet elsewhere
   BOARD: ${{ inputs.board || (github.ref_name == 'drg-port' && 'drg' || 'sweet') }}
@@ -47,7 +52,8 @@ jobs:
     # macos-14 (the last image with Xcode 15) is retired. macos-15's oldest Xcode
     # is 16.0; its iig emits IORPC.kernelContent, which xnu-8796 lacks, so the
     # build takes Xcode 15.0.1's iig output from xnu/iig-xcode15 (tools/iig-pinned.sh)
-    runs-on: macos-15
+    # xnu-12377 needs the macOS 26.5 SDK: macos-26 has Xcode 26.5 (its iig matches xnu-12377, no pin)
+    runs-on: ${{ inputs.xnu == '12377' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -63,16 +69,24 @@ jobs:
           ln -s "$RUNNER_TEMP/xnu-build/dxb" dxb
           git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
-          # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
-          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
           # libfirehose_kernel is built arm64e-only; our kernels are plain arm64
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
           grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
-          # drg: rewrite our copied series into the Nokia 6.1 Plus one (DRG names,
-          # ARMv8.0, Gold-cluster SMP, its framebuffer; dxb's own patches untouched)
-          # and build libfirehose_kernel for ARMv8.0 too
-          if [ "$BOARD" = drg ]; then python3 xnu/drg-overlay.py dxb/patches --dxb dxb; fi
-          ls dxb/patches
+          if [ "$XNU" = 12377 ]; then
+            [ "$BOARD" = drg ] || { echo "::error::xnu 12377 is drg only"; exit 1; }
+            # 26.x applies patches/26.0 (no patches/26.5 dir); ours are DRG-named already
+            cp xnu/patches-12377/*.patch xnu/patches-12377/*.sh dxb/patches/26.0/
+            python3 xnu/drg-overlay.py --dxb-only dxb
+            ls dxb/patches/26.0
+          else
+            # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
+            cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+            # drg: rewrite our copied series into the Nokia 6.1 Plus one (DRG names,
+            # ARMv8.0, Gold-cluster SMP, its framebuffer; dxb's own patches untouched)
+            # and build libfirehose_kernel for ARMv8.0 too
+            if [ "$BOARD" = drg ]; then python3 xnu/drg-overlay.py dxb/patches --dxb dxb; fi
+            ls dxb/patches
+          fi
 
       - name: Deps
         run: |
@@ -82,13 +96,20 @@ jobs:
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
           ls -d /Applications/Xcode*.app
-          # the oldest Xcode, closest to the 15.0.1 the kernel was built with until now
-          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          if [ "$XNU" = 12377 ]; then
+            # the Xcode of the macOS 26.5 release that shipped xnu-12377.121.6
+            XC=/Applications/Xcode_26.5.app
+            WANT="Xcode 26.5"
+          else
+            # the oldest Xcode, closest to the 15.0.1 the kernel was built with until now
+            XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+            WANT="Xcode 16.0"
+          fi
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
-          if [ "$(xcodebuild -version | head -1)" != "Xcode 16.0" ]; then
-            echo "::error::expected Xcode 16.0 as the oldest Xcode of the image"
+          if [ "$(xcodebuild -version | head -1)" != "$WANT" ]; then
+            echo "::error::expected $WANT"
             exit 1
           fi
           xcrun --find iig
@@ -97,11 +118,11 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-          # Xcode 15.0.1's iig output instead of Xcode 16's (see runs-on)
-          IIG: ${{ github.workspace }}/tools/iig-pinned.sh
         shell: bash
         run: |
           set -o pipefail
+          # 8796: Xcode 15.0.1's iig output instead of Xcode 16's (see runs-on)
+          if [ "$XNU" = 8796 ]; then export IIG="$GITHUB_WORKSPACE/tools/iig-pinned.sh"; fi
           cd -P dxb
           echo "building in $PWD"
           bash build.sh 2>&1 | tee build.log
@@ -111,6 +132,7 @@ jobs:
             echo "::error::a patch of the series did not apply"
             exit 1
           fi
+          [ "$XNU" = 8796 ] || exit 0
           # every generated DriverKit file must be the pinned one
           n=0
           for f in build/xnu.obj/*/iokit/DriverKit/*.iig.cpp build/xnu.obj/*/iokit/*/DriverKit/*.iig.cpp; do
@@ -176,6 +198,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ env.BOARD == 'drg' && 'xnu-kernel-drg' || 'xnu-kernel' }}
+          name: ${{ env.XNU == '12377' && 'xnu-kernel-drg-12377' || (env.BOARD == 'drg' && 'xnu-kernel-drg' || 'xnu-kernel') }}
           path: out/
           if-no-files-found: warn

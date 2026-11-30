@@ -1,0 +1,57 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index e67ea79add9e74e840949eb557f878d38299f7c2..db6ad46c8e5645646494dab0fe44fc90fe3d59c4 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -542,7 +542,9 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 		 * Deprecated variables.  We still support these for
+ 		 * backwards compatibility purposes only.
+ 		 */
+-#if XNU_TARGET_OS_OSX && defined(__arm64__)
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM64_BOARD_CONFIG_DRG)
++	/* DRG: the macOS config runs the iOS userland, which wants the
++	 * device-tree names (hw.machine iPhone10,3, hw.model D22AP). */
+ 	/* The following two are kludged for backward
+ 	 * compatibility. Use hw.product/hw.target for something
+ 	 * consistent instead. */
+diff --git a/iokit/Kernel/arm/DrgPlatformExpert.cpp b/iokit/Kernel/arm/DrgPlatformExpert.cpp
+index 4c06658b520bc45a9ae480177a476736d05f95cb..a2eb5ca95f0cf6047dca59c13e8e6e6c04528521 100644
+--- a/iokit/Kernel/arm/DrgPlatformExpert.cpp
++++ b/iokit/Kernel/arm/DrgPlatformExpert.cpp
+@@ -18,8 +18,6 @@ public:
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+-	bool getTargetName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
+-	bool getProductName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(DrgPlatformExpert, IODTPlatformExpert);
+@@ -76,23 +74,9 @@ DrgPlatformExpert::processTopLevel(IORegistryEntry *root)
+ 	}
+ }
+ 
+-bool
+-DrgPlatformExpert::getTargetName(char *name, int maxLength)
+-{
+-	if (name == NULL || maxLength <= 0) {
+-		return false;
+-	}
+-	strlcpy(name, "drg", (size_t)maxLength);
+-	return true;
+-}
+-
+-bool
+-DrgPlatformExpert::getProductName(char *name, int maxLength)
+-{
+-	if (name == NULL || maxLength <= 0) {
+-		return false;
+-	}
+-	strlcpy(name, "Nokia 6.1 Plus", (size_t)maxLength);
+-	return true;
+-}
++/*
++ * hw.target / hw.product come from IODTPlatformExpert: the first root
++ * "compatible" string and "model" (D22AP / iPhone10,3 in the ADT), which
++ * is what the iPhone userland (MobileGestalt) expects.
++ */
+ #endif /* DRG */

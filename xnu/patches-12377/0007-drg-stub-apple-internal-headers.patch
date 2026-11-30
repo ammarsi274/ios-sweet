@@ -1,0 +1,76 @@
+xnu-12377 port: PORTED: t_kpc no longer exists in task.c; hunk dropped
+
+diff --git a/config/MASTER.arm64.drg b/config/MASTER.arm64.drg
+index 8cd3d93e5f07ee4b96d6dfcbb3ae66785ef00625..b3385d7408a1e61cb95074012a2516e2a2fd90d7 100644
+--- a/config/MASTER.arm64.drg
++++ b/config/MASTER.arm64.drg
+@@ -2,7 +2,8 @@
+ # drg (Nokia 6.1 Plus, SDM636): MASTER.arm64.MacOSX plus the open-source
+ # arm64 assembly and pmap (nos_arm_asm, nos_arm_pmap). Apple's own SoC configs
+ # link those from the KDK's closed lib<SOC>.os.<CONFIG>.a instead, which is
+-# arm64e and Apple-silicon specific. kpc is dropped: it programs Apple's PMU.
++# arm64e and Apple-silicon specific. kpc is dropped: it programs Apple's PMU
++# (and kperf does not build without it).
+ #
+ #
+ # Mach Operating System
+@@ -59,7 +60,7 @@
+ #  LIBKERN_RELEASE =[ LIBKERN_BASE zlib ]
+ #  LIBKERN_DEV =    [ LIBKERN_BASE zlib iotracking ]
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE zlib iotracking ]
+-#  PERF_DBG_BASE =  [ config_dtrace mach_kdp config_serial_kdp kdp_interactive_debugging config_kdp_coredump_encryption config_pervasive_energy PERFMON_BASE kperf ]
++#  PERF_DBG_BASE =  [ config_dtrace mach_kdp config_serial_kdp kdp_interactive_debugging config_kdp_coredump_encryption config_pervasive_energy PERFMON_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+ #  PERF_DBG_DEV =   [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
+diff --git a/osfmk/arm64/ppl/sart.h b/osfmk/arm64/ppl/sart.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c18147001d73617f574c125cd62dd6c837d6276
+--- /dev/null
++++ b/osfmk/arm64/ppl/sart.h
+@@ -0,0 +1,13 @@
++/*
++ * drg: Apple's SART (IOMMU for NVMe/ANS) header is not in the open
++ * source drop. There is no SART on Qualcomm hardware; bootstrap is a no-op.
++ */
++#ifndef _ARM64_PPL_SART_H_
++#define _ARM64_PPL_SART_H_
++
++static inline void
++sart_bootstrap(void)
++{
++}
++
++#endif /* _ARM64_PPL_SART_H_ */
+diff --git a/osfmk/arm64/ppl/uat.h b/osfmk/arm64/ppl/uat.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d37320d028cb4226e70936a4a43a47fc38506c6
+--- /dev/null
++++ b/osfmk/arm64/ppl/uat.h
+@@ -0,0 +1,13 @@
++/*
++ * drg: Apple's UAT (GPU unified address translator) header is not in the
++ * open source drop. No UAT on Qualcomm hardware; bootstrap is a no-op.
++ */
++#ifndef _ARM64_PPL_UAT_H_
++#define _ARM64_PPL_UAT_H_
++
++static inline void
++uat_bootstrap(void)
++{
++}
++
++#endif /* _ARM64_PPL_UAT_H_ */
+diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..424f6759b8ef73cc2410cebb2c96f9eac3857d8d
+--- /dev/null
++++ b/osfmk/arm64/tunables/tunables.s
+@@ -0,0 +1,7 @@
++/*
++ * drg: Apple's per-SoC CPU tunables (implementation-defined HID/ACC
++ * register settings applied in start.s) are not in the open source drop,
++ * and none of them exist on Cortex-A76/A55. APPLY_TUNABLES does nothing.
++ */
++.macro APPLY_TUNABLES midr, tmp1, tmp2
++.endmacro

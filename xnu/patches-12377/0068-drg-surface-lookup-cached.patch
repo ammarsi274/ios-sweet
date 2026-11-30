@@ -1,0 +1,66 @@
+diff --git a/iokit/Kernel/arm/DrgSurface.cpp b/iokit/Kernel/arm/DrgSurface.cpp
+index 978d47e535396c862b0b871da911c918002b2379..c911c997a5a7fa975edaf980e7c9c4861c1a0f8e 100644
+--- a/iokit/Kernel/arm/DrgSurface.cpp
++++ b/iokit/Kernel/arm/DrgSurface.cpp
+@@ -407,7 +407,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	OSArray *fRefs;
+ 
+ 	DrgSurfaceRef *findRef(uint32_t id, unsigned int *index);
+-	IOReturn addRef(DrgSurface *s, DrgSurfaceRef **refOut);
++	IOReturn addRef(DrgSurface *s, DrgSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(DrgSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
+ 
+@@ -495,17 +495,25 @@ IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
+ /*
+  * Count one more create/lookup of s by this client, mapping it into the
+  * task the first time. Takes over the caller's user count on s.
++ *
++ * A lookup of a surface this client already has maps nothing and counts
++ * nothing (*existing): IOSurface.framework then gets base address -1 in the
++ * lock result and reuses its cached IOSurfaceClient. Counting it instead
++ * made the framework build a second client for the same id; releasing that
++ * one (traps 4 + 5) unmapped the memory under the first (backboardd
++ * snapshot crash in CGDataProviderCreateWithData).
+  */
+ IOReturn
+-IOSurfaceRootUserClient::addRef(DrgSurface *s, DrgSurfaceRef **refOut)
++IOSurfaceRootUserClient::addRef(DrgSurface *s, DrgSurfaceRef **refOut, bool *existing)
+ {
++	*existing = false;
+ 	IOLockLock(fLock);
+ 	DrgSurfaceRef *ref = findRef(s->id, NULL);
+ 	if (ref != NULL && ref->surface == s) {
+-		ref->count++;
+ 		IOLockUnlock(fLock);
+ 		drg_surface_put(s);
+ 		*refOut = ref;
++		*existing = true;
+ 		return kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(fLock);
+@@ -615,7 +623,8 @@ IOReturn
+ IOSurfaceRootUserClient::returnSurface(DrgSurface *s, IOExternalMethodArguments *args)
+ {
+ 	DrgSurfaceRef *ref = NULL;
+-	IOReturn ret = addRef(s, &ref);
++	bool existing = false;
++	IOReturn ret = addRef(s, &ref, &existing);
+ 	if (ret != kIOReturnSuccess) {
+ 		return ret;
+ 	}
+@@ -624,10 +633,13 @@ IOSurfaceRootUserClient::returnSurface(DrgSurface *s, IOExternalMethodArguments
+ 		ret = kIOReturnNoMemory;
+ 	} else {
+ 		drg_surface_fill_result(s, ref, out);
++		if (existing) {
++			put64(out, 0x00, ~0ULL);        /* "already yours": use the cached client */
++		}
+ 		ret = drg_struct_out(args, out, DRG_SURFACE_RESULT_SIZE);
+ 		IOFreeData(out, DRG_SURFACE_RESULT_SIZE);
+ 	}
+-	if (ret != kIOReturnSuccess) {
++	if (ret != kIOReturnSuccess && !existing) {
+ 		/* The caller never learns the id: undo this create/lookup. */
+ 		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
+ 	}

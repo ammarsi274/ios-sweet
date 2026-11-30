@@ -1,0 +1,209 @@
+xnu-12377 port: PORTED: entropy/write_random moved to SHA-512 via g_crypto_funcs; DRG maps SHA512_* to built-in ccsha512_ltc_di (drg_sha512.h); DRG PRNG block kept
+
+diff --git a/osfmk/prng/drg_sha512.h b/osfmk/prng/drg_sha512.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f57f9e33e5891de505126fd88dd295ec57e0886b
+--- /dev/null
++++ b/osfmk/prng/drg_sha512.h
+@@ -0,0 +1,35 @@
++/*
++ * DRG: no corecrypto kext is loaded, so libkern's SHA512_* (dispatched through
++ * g_crypto_funcs) are unusable. The entropy accumulator and write_random use
++ * the kernel's built-in SHA-512 (ccsha512_ltc_di, as bootseed_init does).
++ */
++#ifndef _PRNG_DRG_SHA512_H_
++#define _PRNG_DRG_SHA512_H_
++#if defined(DRG)
++#include <libkern/crypto/sha2.h>
++#include <corecrypto/ccdigest.h>
++#include <corecrypto/ccsha2.h>
++
++static inline void
++drg_sha512_init(SHA512_CTX *c)
++{
++	ccdigest_init(&ccsha512_ltc_di, c->ctx);
++}
++
++static inline void
++drg_sha512_update(SHA512_CTX *c, const void *data, size_t len)
++{
++	ccdigest_update(&ccsha512_ltc_di, c->ctx, len, data);
++}
++
++static inline void
++drg_sha512_final(void *digest, SHA512_CTX *c)
++{
++	ccdigest_final(&ccsha512_ltc_di, c->ctx, digest);
++}
++
++#define SHA512_Init     drg_sha512_init
++#define SHA512_Update   drg_sha512_update
++#define SHA512_Final    drg_sha512_final
++#endif /* DRG */
++#endif /* _PRNG_DRG_SHA512_H_ */
+diff --git a/osfmk/prng/entropy.c b/osfmk/prng/entropy.c
+index d999eb8659154209e1fe762b9cf7d4a7b811ef86..bd2a7a1af5337a034bcc203f7edd874539b10553 100644
+--- a/osfmk/prng/entropy.c
++++ b/osfmk/prng/entropy.c
+@@ -40,6 +40,7 @@
+ #include <machine/machine_routines.h>
+ #include <libkern/section_keywords.h>
+ #include <sys/cdefs.h>
++#include <prng/drg_sha512.h>
+ 
+ // The number of samples we can hold in an entropy buffer.
+ #define ENTROPY_MAX_SAMPLE_COUNT (2048)
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 504b3fa7c742e2a06ed3b0588fe27db225c10f20..4bffcf23c437c7f8f79b09bac47006546a8ac8e5 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -42,6 +42,7 @@
+ #include <corecrypto/cckprng.h>
+ #include <corecrypto/ccsha2.h>
+ #include <corecrypto/cchmac.h>
++#include <prng/drg_sha512.h>
+ 
+ static struct cckprng_ctx *prng_ctx;
+ 
+@@ -328,6 +329,141 @@ read_frandom(void * buffer, u_int numBytes)
+ 	read_erandom(buffer, numBytes);
+ }
+ 
++#if defined(DRG)
++/*
++ * The corecrypto kext normally installs the kernel PRNG. DRG has no such
++ * kext: use the built-in HMAC-SHA256 DRBG, just as early_random does. A
++ * single mutex serializes generation and reseeding across all CPUs. This
++ * favors a small, auditable bring-up implementation over per-CPU scaling.
++ * This registers only the PRNG, not the unrelated g_crypto_funcs table.
++ */
++#include <kern/startup.h>
++
++static LCK_GRP_DECLARE(drg_prng_group, "drg-prng");
++static LCK_MTX_DECLARE(drg_prng_lock, &drg_prng_group);
++static struct cckprng_ctx drg_prng_ctx;
++static const struct ccdrbg_nisthmac_custom drg_prng_custom = {
++	.di = &ccsha256_ltc_di,
++	.strictFIPS = 0,
++};
++static cckprng_getentropy drg_getentropy;
++static void *drg_getentropy_arg;
++static unsigned drg_max_ngens;
++static bool drg_generators[MAX_CPUS];
++
++static struct ccdrbg_state *
++drg_prng_state(struct cckprng_ctx *ctx)
++{
++	return (struct ccdrbg_state *)ctx->drbg_state;
++}
++
++static void
++drg_prng_check(int status)
++{
++	if (status != CCDRBG_STATUS_OK) {
++		panic("DRG HMAC DRBG error %d", status);
++	}
++}
++
++static void
++drg_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned max_ngens,
++    size_t seed_nbytes, const void *seed, size_t nonce_nbytes, const void *nonce,
++    cckprng_getentropy getentropy, void *getentropy_arg)
++{
++	assert(max_ngens > 0 && max_ngens <= MAX_CPUS);
++	ccdrbg_factory_nisthmac(&ctx->drbg_info, &drg_prng_custom);
++	assert(ctx->drbg_info.size <= sizeof(ctx->drbg_state));
++	const char ps[] = "xnu drg kernel random";
++	drg_prng_check(ccdrbg_init(&ctx->drbg_info, drg_prng_state(ctx),
++	    seed_nbytes, seed, nonce_nbytes, nonce, sizeof(ps) - 1, ps));
++	drg_getentropy = getentropy;
++	drg_getentropy_arg = getentropy_arg;
++	drg_max_ngens = max_ngens;
++}
++
++static void
++drg_prng_init(struct cckprng_ctx *ctx, size_t seed_nbytes, const void *seed,
++    size_t nonce_nbytes, const void *nonce, cckprng_getentropy getentropy,
++    void *getentropy_arg)
++{
++	drg_prng_init_with_getentropy(ctx, MAX_CPUS, seed_nbytes, seed,
++	    nonce_nbytes, nonce, getentropy, getentropy_arg);
++}
++
++static void
++drg_prng_initgen(__unused struct cckprng_ctx *ctx, unsigned gen_idx)
++{
++	lck_mtx_lock(&drg_prng_lock);
++	assert(gen_idx < drg_max_ngens);
++	assert(!drg_generators[gen_idx]);
++	drg_generators[gen_idx] = true;
++	lck_mtx_unlock(&drg_prng_lock);
++}
++
++static void
++drg_prng_reseed(struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
++{
++	lck_mtx_lock(&drg_prng_lock);
++	drg_prng_check(ccdrbg_reseed(&ctx->drbg_info, drg_prng_state(ctx),
++	    nbytes, seed, 0, NULL));
++	lck_mtx_unlock(&drg_prng_lock);
++}
++
++static void
++drg_prng_refresh(struct cckprng_ctx *ctx)
++{
++	/* The entropy callback also uses try-lock; refresh must not wait. */
++	if (!lck_mtx_try_lock(&drg_prng_lock)) {
++		return;
++	}
++	uint8_t entropy[CCKPRNG_ENTROPY_SIZE];
++	size_t nbytes = sizeof(entropy);
++	int32_t nsamples = drg_getentropy(&nbytes, entropy, drg_getentropy_arg);
++	if (nsamples < 0) {
++		panic("DRG PRNG entropy health test failed");
++	}
++	if (nsamples >= 256) {
++		assert(nbytes >= SEED_SIZE && nbytes <= sizeof(entropy));
++		drg_prng_check(ccdrbg_reseed(&ctx->drbg_info, drg_prng_state(ctx),
++		    nbytes, entropy, 0, NULL));
++	}
++	cc_clear(sizeof(entropy), entropy);
++	lck_mtx_unlock(&drg_prng_lock);
++}
++
++static void
++drg_prng_generate(struct cckprng_ctx *ctx, unsigned gen_idx,
++    size_t nbytes, void *out)
++{
++	assert(nbytes <= CCKPRNG_GENERATE_MAX_NBYTES);
++	lck_mtx_lock(&drg_prng_lock);
++	assert(gen_idx < drg_max_ngens && drg_generators[gen_idx]);
++	drg_prng_check(ccdrbg_generate(&ctx->drbg_info, drg_prng_state(ctx),
++	    nbytes, out, 0, NULL));
++	lck_mtx_unlock(&drg_prng_lock);
++}
++
++__startup_func
++static void
++drg_prng_startup(void)
++{
++	/* Ensure the boot seed exists before registration erases the early DRBG. */
++	(void)early_random();
++	const struct cckprng_funcs funcs = {
++		.init = drg_prng_init,
++		.initgen = drg_prng_initgen,
++		.reseed = drg_prng_reseed,
++		.refresh = drg_prng_refresh,
++		.generate = drg_prng_generate,
++		.init_with_getentropy = drg_prng_init_with_getentropy,
++	};
++	register_and_init_prng(&drg_prng_ctx, &funcs);
++	kprintf("DRG PRNG: HMAC-SHA256 registered\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, drg_prng_startup);
++#endif /* DRG */
++
++
+ void
+ register_and_init_prng(struct cckprng_ctx *ctx, const struct cckprng_funcs *funcs)
+ {

@@ -1,0 +1,60 @@
+diff --git a/iokit/Kernel/arm/DrgFramebuffer.cpp b/iokit/Kernel/arm/DrgFramebuffer.cpp
+index 1eff847271ce6ee4e618ac71456c3d4c2d94efb6..fe86b27a35c3662f0a51b349fab6e4420a28bf33 100644
+--- a/iokit/Kernel/arm/DrgFramebuffer.cpp
++++ b/iokit/Kernel/arm/DrgFramebuffer.cpp
+@@ -26,11 +26,13 @@
+  *
+  * The panel memory itself is published as an IOSurface and returned as the
+  * default framebuffer surface. The kernel text console keeps drawing over
+- * the GUI by default: pausing it (boot-arg drgfb_noconsole=1, on the
+- * first swap) switches the console to serial, which also hides panics.
++ * the GUI by default: boot-arg drgfb_noconsole=1 stops drawing it from
++ * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "DrgSurface.h"
+ 
++extern "C" int drg_console_muted;     /* osfmk/console/serial_console.c */
++
+ #if defined(DRG)
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+@@ -290,9 +292,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		int quiet = 0;
+ 		fConsolePaused = true;
+ 		if (PE_parse_boot_argn("drgfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+-			PE_Video video;
+-			PE_current_console(&video);
+-			PE_initialize_console(&video, kPEDisableScreen);
++			/* Not PE_initialize_console(kPEDisableScreen): its console switch
++			 * writes the read-only-late cons_ops_index and panics. */
++			drg_console_muted = 1;
+ 		}
+ 	}
+ 
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 6f01b3ae3120a28bf4481eea811ea29dbf57254c..663b86eaa3b409fd2edf4d2773dbbd356678d259 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -277,6 +277,12 @@ _cnputc(char c, bool poll)
+  */
+ #if defined(ARM64_BOARD_CONFIG_DRG)
+ extern void drg_log_append(const char *c, int size);  /* bsd/dev/drg_ufs.c */
++/*
++ * Set by AppleCLCD (boot-arg drgfb_noconsole=1) once the GUI presents:
++ * console text still goes to the persistent log, but is not drawn over
++ * the GUI. A panic draws again.
++ */
++int drg_console_muted;
+ #endif
+ 
+ static inline void
+@@ -284,6 +290,9 @@ _cnputs(char *c, int size, bool poll)
+ {
+ #if defined(ARM64_BOARD_CONFIG_DRG)
+ 	drg_log_append(c, size);
++	if (drg_console_muted && !panic_active()) {
++		return;
++	}
+ #endif
+ 
+ 	if (disableConsoleOutput) {

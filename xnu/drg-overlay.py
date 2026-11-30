@@ -163,6 +163,10 @@ def patch_dxb(dxb_dir):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--dxb-only":
+        # xnu-12377 series (xnu/patches-12377) is DRG-named already: only build.sh changes
+        patch_dxb(sys.argv[2])
+        sys.exit(0)
     main(sys.argv[1])
     if "--dxb" in sys.argv:
         patch_dxb(sys.argv[sys.argv.index("--dxb") + 1])

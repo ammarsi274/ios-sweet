@@ -1,0 +1,28 @@
+diff --git a/bsd/kern/drg_amfi.c b/bsd/kern/drg_amfi.c
+index 9b08a04dd7a4b6e43d3c1a005b83e7600ba296c0..d8b021a8beb30757e6802f384efc8f25bc572b76 100644
+--- a/bsd/kern/drg_amfi.c
++++ b/bsd/kern/drg_amfi.c
+@@ -247,9 +247,12 @@ drg_amfi_register(void)
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, drg_amfi_register);
+ 
+ /*
+- * Every signed binary on the root filesystem is a platform binary. New
+- * signatures (ubc_cs_blob_add passes its writable copy; revalidation passes
+- * the read-only blob itself) get their entitlements here.
++ * The signature reached this hook validated, so mark it CS_SIGNED like AMFI
++ * does: exec copies the flag to the process, and csproc_get_blob() (csops
++ * status, cdhash, platform and entitlement queries by process) ignores
++ * processes without it. Every signed binary on the root filesystem is a
++ * platform binary. New signatures (ubc_cs_blob_add passes its writable copy;
++ * revalidation passes the read-only blob itself) get their entitlements here.
+  */
+ static int
+ drg_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+@@ -259,6 +262,7 @@ drg_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+     __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
+ {
+ 	mount_t mp = vnode_mount(vp);
++	*cs_flags |= CS_SIGNED;
+ 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
+ 		*cs_flags |= CS_PLATFORM_BINARY;
+ 	}
