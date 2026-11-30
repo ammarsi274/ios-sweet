@@ -25,11 +25,14 @@ def main():
     new_img, new_list, phone_list, out = sys.argv[1:5]
     a, b = load(new_list), load(phone_list)
     assert len(a) == len(b), 'chunk lists differ in length'
+    # A sparse chunk header holds its total size in 32 bits: at most MAXRUN MiB per chunk (a whole new root,
+    # iOS 27 r1 2026-11-30, has runs of > 4 GiB of changed data).
+    MAXRUN = 1024
     runs, i = [], 0
     while i < len(a):
         same = a[i] == b[i]
         j = i
-        while j < len(a) and (a[j] == b[j]) == same:
+        while j < len(a) and (a[j] == b[j]) == same and j - i < MAXRUN:
             j += 1
         runs.append((same, i, j - i))
         i = j

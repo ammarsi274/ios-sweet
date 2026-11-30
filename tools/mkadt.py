@@ -80,6 +80,7 @@ IDENTITY = {
     N104AP_ADT: ('N104AP', 'iPhone12,1', 'N104', 'N104AP'),
 }
 PRODUCT_ADT = D22AP_ADT
+SEED_LEN = 64       # /chosen/random-seed bytes; 256 with --ios27 (xnu-12377)
 
 
 def d22ap_product(path=None):
@@ -122,7 +123,10 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
         gicr = DRG_GICR
     fb, fb_size, fb_h = (DRG_FB, DRG_FB_SIZE, DRG_FB_H) if drg else (FB, FB_SIZE, FB_H)
     shim_name = 'drg-shim' if drg else 'sweet-shim'
-    seed = seed if seed is not None else os.urandom(64)
+    # xnu-12377 asks the bootloader for 4 * SHA512_DIGEST_LENGTH = 256 seed bytes and panics with fewer
+    # (prng_random.c bootseed_init_bootloader; iOS 27 boot #1: "Expected 256 seed bytes ... but got 64");
+    # xnu-8796 (iOS 16) took 64.
+    seed = seed if seed is not None else os.urandom(SEED_LEN)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
 
@@ -313,6 +317,7 @@ if __name__ == '__main__':
         sys.exit(f'unknown board {board!r} (sweet, drg)')
     if '--ios27' in sys.argv:
         PRODUCT_ADT = N104AP_ADT
+        SEED_LEN = 256
         if not os.path.exists(PRODUCT_ADT):
             sys.exit(f'{PRODUCT_ADT} missing: decode DeviceTree.n104ap.im4p from the iOS 27 IPSW')
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board)
