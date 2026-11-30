@@ -1,6 +1,23 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## >>> DRG (Nokia 6.1 Plus) handoff, 2026-11-26 (read first; full log: F:\Nokia-HackiOs\drg\BOOTLOG.md, newest first) <<<
+## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
+- **Milestone 3 built (not booted):** DRG kernel on xnu-12377.121.6 = `xnu/patches-12377` (104 patches + 3 stage
+  scripts; PORTING.md says what changed per patch). CI: `gh workflow run xnu.yml --ref drg-port -f xnu=12377
+  -f board=drg` (macos-26, Xcode 26.5, dxb MACOS_VERSION 26.5, KDK 25F71). Green run 46380903928:
+  kernel.development.drg 22,075,800 B, sha256 709bf76ae6f337b5..., plain arm64, ARMv8.0 check passed. Local copy
+  F:\Nokia-HackiOs\ci-cc\k12377-run5. Earlier runs 46369688394 / 46373311944 / 46375926131 / 46378185222 fixed in 0925.
+- **Port workspace (WSL):** /root/port12377/git = pristine 12377 + one commit per patch; regenerate the series with
+  F:\Nokia-HackiOs\port12377-fix\export.py. Build tree of run 46380903928 for local compiles:
+  `tools/xnu-cc.py` (now maps the KDK platform headers, drops -mno-implicit-sme).
+- **Cache (WSL /root/dsc27p):** PAC rewritten, LSE hot sites -> islands now INSIDE the cache (dsc_island_merge.py),
+  21 ldraa fixed (ldra_fix.c), all 81 files rehashed (0 mismatched). Backups of the 7 edited files:
+  /root/ios27/island-hosts-backup.
+- **Next: milestone 4** = iOS 27 root image: the patched cache + PAC/LSE rewrite and re-signing of every Mach-O
+  outside the cache (executables are arm64e too and NOT rewritten yet), our DRG libraries, then the first boot
+  (needs the user's "Yes, flash and boot"). Open: names of the 10 new syscalls (the kernel now logs each one used),
+  IOSurface/IOMobileFramebuffer user-client ABI of iOS 27, Mach traps/MIG comparison, 1 ldrab in libsystem_m.
+
+## >>> DRG (Nokia 6.1 Plus) handoff, 2026-11-26 (iOS 16; full log: full log: F:\Nokia-HackiOs\drg\BOOTLOG.md, newest first) <<<
 - **Now (2026-11-26):** on the phone boot_a = #60 (kernel CI 45762997330: 0920 IOSurface wrap refused, 0921 live
   log), root **r30** (libdrgeagl -DDRG_EAGL_GPU). Boot #60: backboardd drew with the GPU ~15 min, then crashed
   (gralloc1 Lock was NULL); touch fingers 2+ were read one byte late (stuck corner touch). Both fixed in source,

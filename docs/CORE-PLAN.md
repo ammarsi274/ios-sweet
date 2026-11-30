@@ -1,7 +1,7 @@
 # CORE PLAN: iOS 27 on the Nokia 6.1 Plus (DRG)
 
 The master plan for the whole port. Keep this file in the project folder and update it at every milestone.
-Last update: 2026-11-29 (milestone 2 hot tier done).
+Last update: 2026-11-30 (milestone 3 kernel built: xnu-12377 DRG, CI run 46380903928; not booted yet).
 
 ```
  Goal:  iOS 27 (iPhone 11 userland, build 24B156) running smoothly on the Nokia 6.1 Plus:
@@ -28,8 +28,8 @@ In the chat this is an inline visual (chart/diagram widget); for a milestone it 
 | F | Feasibility of iOS 27 | **done** 2026-11-29 | GL path still in CoreAnimation; 35.4 M v8.0-illegal instructions; 10 new syscalls |
 | 1 | Pointer-authentication rewrite of the shared cache | **done** (offline) | 34,253,401 words rewritten; census 0; 0 words changed outside code |
 | 1b | Code-signature page hashes of the rewritten cache | **done** 2026-11-29 | parser proven on the original (448,721 hashes, 0 mismatched); 227,536 rewritten in the copy, 0 mismatched after; Apple's CMS no longer matches -> kernel (3) accepts the cache by its page hashes |
-| 2 | Newer atomics (LSE, 1.09 M sites) and rare classes | **hot tier done** 2026-11-29 | stubs proven on the phone (300,000 cases 0 fail; 8-thread counters exact); 5,932 hot sites patched into 6 islands, 0 out of range; 988 hot casp/min/max + all cold sites -> kernel emulation (milestone 3). Islands must be mapped by our kernel |
-| 3 | Kernel: DRG series from xnu-8796 to xnu-12377 + iOS 27 deltas | planned | boots to launchd with the iOS 27 root |
+| 2 | Newer atomics (LSE, 1.09 M sites) and rare classes | **hot tier done** 2026-11-29 | stubs proven on the phone (300,000 cases 0 fail; 8-thread counters exact); 5,932 hot sites patched into 6 islands, 0 out of range; 988 hot casp/min/max + all cold sites -> kernel emulation. 2026-11-30: islands merged INTO the cache (each extends its host sub-file's r-x mapping, signature regrown; 448,744 page hashes, 0 mismatched) -> dyld maps them, no kernel code; 21 of 22 ldraa -> ldr/ldur |
+| 3 | Kernel: DRG series from xnu-8796 to xnu-12377 + iOS 27 deltas | **built** 2026-11-30 (boot = milestone 4) | `xnu/patches-12377`: 104 patches (88 unchanged, 14 ported, 3 new, 3 dropped as upstream); 0924 = arm64e exec, unsigned auth rebases, 256 B red zone, iOS 27 syscalls -> ENOSYS+log, LSE trap counters; CI 46380903928: kernel.development.drg 22,075,800 B, arm64 (not arm64e), ARMv8.0 check passed, sha256 709bf76a... (5 CI runs: 6 compile errors, 1 missing closed source, 2 undefined symbols, 30 exports) |
 | 4 | Root image for iOS 27 (patched cache, our libraries) | planned | first iOS 27 boot, logs pulled |
 | 5 | Display + touch + charging on iOS 27 | planned | lock screen visible (screen thumbnail in log) |
 | 6 | GPU drawing (Adreno, CoreAnimation GL path) | planned | lock/home screen drawn by the GPU |
@@ -46,7 +46,7 @@ flowchart LR
   M1 --> M1b[1b code signature done]
   M1b --> M2[2 atomics hot tier done]
   M2 --> M4[4 iOS 27 root]
-  K[3 kernel xnu-12377 + deltas] --> M4
+  K[3 kernel xnu-12377 built] --> M4
   M4 --> M5[5 display touch charging]
   M5 --> M6[6 GPU drawing]
   M6 --> M8[8 smooth 60 Hz]

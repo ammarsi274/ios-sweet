@@ -71,3 +71,28 @@ User: "go for 27, we will apply fixes and patches gradually, otherwise 26.5".
   (/root/ios27/lse.islands: 0x1800c0000, 0x188168000, 0x1900ec000, 0x19813c000, 0x1b0150000, 0x240128000).
   Checks: 5,932/5,932 site -> stub -> site+4 round trips; diff vs original 36,083,718 words, 0 outside code + signature
   regions; signatures rehashed, 0 mismatched.
+- **Milestone 3, kernel series on xnu-12377.121.6 (2026-11-30):** replay of the 8796 series (84 base + 24 DRG,
+  overlay applied) onto pristine 12377: 607 hunks, 54 failed, in 32 patches; most were knock-ons from four files
+  (iokit/conf/files.arm64, serial_console.c, MakeInc.def, start.s). Ported patch by patch in a git tree
+  (/root/port12377/git): 3 dropped as upstream (0001 clang flag, 0002 UIO_STACKBUF, 0005 pmap reserved field),
+  14 ported by hand (PORTING.md lists each change), 88 unchanged, new 0081 (MASTER.arm64.drg rebuilt from 12377's
+  MacOSX config, PPL-less nos_arm_* path, no CPU counters; no closed KDK SoC library for DRG) and new 0924. Fuzz
+  review: 9 patches applied only with fuzz; every fuzzed hunk checked in place; one misplacement found and fixed
+  (0015 query guard had landed in load_legacy_trust_cache). Export (xnu/patches-12377) re-applied with git apply
+  to pristine 12377 = the ported tree, byte for byte; dxb's 26.0 patches apply on top except link_kdk and
+  remove_applefeatures_include, which also fail on pristine 12377 (already upstream).
+  Build route: dxb MACOS_VERSION=26.5 (macos-265 release: xnu-12377.121.6, hfs-715.120.4, libpthread-539.100.4),
+  KDK 26.5 25F71 (in dortania's manifest), runner macos-26 with Xcode 26.5 (iig native, no pin).
+- **Kernel facts read in xnu-12377 (no guesses):** (a) the built-in DRG AMFI (0025/0035/0036) never checks the
+  CMS; cache files are accepted by their CodeDirectory + page hashes; the shared-region trust-cache check falls
+  back to the root-owner path (query_trust_cache returns KERN_NOT_FOUND before touching amfi). (b) ml_grade_binary
+  returns 0 for arm64e slices on an ARM64_V8 host: every iOS 27 binary would fail exec -> 0924 grades them 8.
+  (c) slide info v3/v5 write authenticated rebases only under ptrauth_calls: on our non-PAC kernel those words
+  kept their raw chain values -> 0924 stores the slid pointer unsigned. (d) signal red zone was 128 B; the stubs
+  use sp-160..sp-136 -> 256 B. (e) nosys sends SIGSYS; the iOS 27 numbers now use enosys (logged once per number).
+  (f) cache sub-file headers have no room for another mapping entry (24 free bytes, 32 needed), but every island
+  starts exactly where its host file's only r-x mapping ends: tools/ios27/dsc_island_merge.py extends that
+  mapping, inserts the island, moves and regrows the signature (6 files, 23 new page slots); islands read back
+  byte-identical through the new mappings; 448,744 page hashes, 0 mismatched. No kernel mapping code needed.
+  (g) the 22 ldraa/ldrab: 21 in libc++abi (exception unwinding) -> ldr pre-index / ldur (tools/ios27/ldra_fix.c);
+  1 left in libsystem_m (ldrab x22, [x29, #-3640], offset out of ldur range).
