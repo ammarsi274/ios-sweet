@@ -1,0 +1,22 @@
+xnu-12377 port: NEW: DrgCPU::startAll no longer calls processor_start (12377: no-op returning KERN_FAILURE; ml_processor_register boots each CPU). iOS 27 boot #3 panic: cpu=0 processor_start failed: 5
+
+diff --git a/iokit/Kernel/arm/DrgCPU.cpp b/iokit/Kernel/arm/DrgCPU.cpp
+index 5bf81e4ed4c139a379850c69c67436fa6b338f8e..fd79dafca0f70db21fed7934c13faa4b0ee5181b 100644
+--- a/iokit/Kernel/arm/DrgCPU.cpp
++++ b/iokit/Kernel/arm/DrgCPU.cpp
+@@ -150,11 +150,10 @@ DrgCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	}
+ 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+ 		DrgCPU *cpu = __atomic_load_n(&drg_cpus[i], __ATOMIC_ACQUIRE);
+-		kern_return_t kr = processor_start(cpu->machProcessor);
+-		if (kr != KERN_SUCCESS) {
+-			panic("DRG CPU: cpu=%u processor_start failed: %d", i, kr);
+-		}
+-		/* processor_start() is asynchronous for secondaries in this XNU. */
++		/*
++		 * xnu-12377: ml_processor_register() already booted this CPU (processor_boot, no USE_APPLEARMSMP);
++		 * the processor_start KPI is processor_start_from_kext, a no-op returning KERN_FAILURE. Only wait.
++		 */
+ 		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !drg_cpu_signal_is_enabled(i)) {
