@@ -81,6 +81,11 @@ IDENTITY = {
 }
 PRODUCT_ADT = D22AP_ADT
 SEED_LEN = 64       # /chosen/random-seed bytes; 256 with --ios27 (xnu-12377)
+# xnu-12377 asserts on use when iBoot did not write /chosen/kernel-ctrr-to-be-enabled (machine_routines.c
+# ml_unsafe_kernel_text: assert(_unsafe_kernel_text_initialized); iOS 27 boot #4 panic, caller
+# dtrace_sdt_probes_restricted). Its only users on DRG are DTrace and platform tests (PPL is XNU_MONITOR only).
+# 1 = what iBoot writes on production iPhones: DTrace treats kernel text as locked and never patches it.
+CHOSEN_IOS27 = []
 
 
 def d22ap_product(path=None):
@@ -135,6 +140,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
         ('dram-base', u64(phys_base)),
         ('dram-size', u64(mem_size)),
         ('random-seed', seed),
+    ] + CHOSEN_IOS27 + [
         ('debug-enabled', u32(1)),
         ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),
         ('firmware-version', cstr(shim_name)),
@@ -319,6 +325,7 @@ if __name__ == '__main__':
     if '--ios27' in sys.argv:
         PRODUCT_ADT = N104AP_ADT
         SEED_LEN = 256
+        CHOSEN_IOS27 = [('kernel-ctrr-to-be-enabled', u32(1))]
         if not os.path.exists(PRODUCT_ADT):
             sys.exit(f'{PRODUCT_ADT} missing: decode DeviceTree.n104ap.im4p from the iOS 27 IPSW')
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board)
