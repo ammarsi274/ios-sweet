@@ -1,0 +1,245 @@
+xnu-12377 port: NEW: console ring written raw to userdata +drgklog MiB (default 40960, past the HFS volume, checked) every 2 s for 5 min then 60 s, and at kPEPanicBegin/kPEPanicDiagnosticsDone (polled); TWRP reads it (tools/drg-klog-pull.sh). iOS 27 boots end before logd and the USB log cannot be attached
+
+diff --git a/bsd/dev/drg_emmc.c b/bsd/dev/drg_emmc.c
+index 37c119233056ba97607afeaa79a438245c407a88..89bbe3f6afbd670efc75fedb0042d6fc0bdea856 100755
+--- a/bsd/dev/drg_emmc.c
++++ b/bsd/dev/drg_emmc.c
+@@ -50,6 +50,8 @@
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+@@ -150,6 +152,8 @@ void drg_ts_init(void);                                        /* bsd/dev/drg_ts
+ 
+ static LCK_GRP_DECLARE(drg_emmc_grp, "drg_emmc");
+ static LCK_MTX_DECLARE(drg_emmc_lock, &drg_emmc_grp);
++/* set while drg_emmc_lock is held around controller I/O: the panic path cannot take the lock (patch 0928) */
++static volatile uint32_t drg_emmc_busy;
+ 
+ static inline uint32_t
+ hc_rd(uint32_t off)
+@@ -546,6 +550,7 @@ drg_emmc_strategy(buf_t bp)
+ 	}
+ 	uint64_t t0 = mach_absolute_time();
+ 	lck_mtx_lock(&drg_emmc_lock);
++	drg_emmc_busy = 1;
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint32_t want = MIN(count - done, chunk);
+ 		uint64_t lba = se.first_lba + (off + done) / SECTOR;
+@@ -568,6 +573,7 @@ drg_emmc_strategy(buf_t bp)
+ 	if (!error && !is_read && (buf_flags(bp) & B_FUA)) {
+ 		error = flush_cache();
+ 	}
++	drg_emmc_busy = 0;
+ 	lck_mtx_unlock(&drg_emmc_lock);
+ 	drg_perf_emmc(!is_read, count - buf_resid(bp), mach_absolute_time() - t0);
+ 	buf_unmap(bp);
+@@ -619,7 +625,9 @@ drg_emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 			return 0;
+ 		}
+ 		lck_mtx_lock(&drg_emmc_lock);
++		drg_emmc_busy = 1;
+ 		error = flush_cache();
++		drg_emmc_busy = 0;
+ 		lck_mtx_unlock(&drg_emmc_lock);
+ 		return error;
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+@@ -685,6 +693,141 @@ static const struct cdevsw drg_emmc_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++/*
++ * Kernel log to the eMMC (patch 0928): the newest <= 1 MiB of the console ring (bsd/dev/drg_log.c) is written
++ * raw into userdata at boot-arg drgklog=<MiB> (default 40960; 0 = off), past the iOS volume, so TWRP can read it
++ * (tools/drg-klog-pull.sh) when a boot ends before userland. Sector 0: header; then the console bytes, oldest
++ * first. Every 2 s while new bytes arrived, and from the panic path (drg_emmc_klog_panic).
++ */
++#define KLOG_BYTES		(1u << 20)
++#define KLOG_DEFAULT_MIB	40960u
++#define KLOG_PERIOD_MS		2000u
++
++static uint64_t klog_lba;		/* absolute LBA of the header sector; 0 = off */
++static uint32_t klog_seq;
++static uint64_t klog_written;		/* console total at the last write */
++static int klog_in_panic;
++
++extern uint32_t drg_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern uint64_t drg_log_position(void);
++
++/* Caller holds drg_emmc_lock, or the system is panicking. */
++static int
++klog_write(void)
++{
++	char *hdr = (char *)(se.dma + DESC_BYTES);
++	char *data = hdr + SECTOR;
++	uint64_t total = drg_log_position();
++	uint64_t pos = total > KLOG_BYTES ? total - KLOG_BYTES : 0;
++	uint32_t n = 0, got;
++	uint64_t now = mach_absolute_time();
++
++	while (n < KLOG_BYTES && (got = drg_log_copy(&pos, data + n, KLOG_BYTES - n)) > 0) {
++		n += got;
++	}
++	for (uint32_t i = n; i % SECTOR; i++) {
++		data[i] = 0;
++	}
++	for (uint32_t i = 0; i < SECTOR; i++) {
++		hdr[i] = 0;
++	}
++	klog_seq++;
++	memcpy(hdr, "DRGKLOG1", 8);
++	memcpy(hdr + 8, &total, 8);
++	memcpy(hdr + 16, &n, 4);
++	memcpy(hdr + 20, &klog_seq, 4);
++	memcpy(hdr + 24, &now, 8);
++	int error = write_sectors(klog_lba, 1 + (n + SECTOR - 1) / SECTOR, DESC_BYTES);
++	if (!error) {
++		error = flush_cache();
++	}
++	if (!error) {
++		klog_written = total;
++	}
++	return error;
++}
++
++/*
++ * Decide the log area once, at init (lock held): writes on, area inside the partition, and the HFS+ volume
++ * (header at partition byte 1024: signature, blockSize at +40, totalBlocks at +44, big endian) ends at or
++ * before it. Anything else leaves it off.
++ */
++static void
++klog_setup(void)
++{
++	uint32_t mib = KLOG_DEFAULT_MIB;
++	PE_parse_boot_argn("drgklog", &mib, sizeof(mib));
++	if (mib == 0 || !se.writable) {
++		printf("DRG EMMC: kernel log to eMMC off (%s)\n", mib ? "read-only" : "drgklog=0");
++		return;
++	}
++	uint64_t off = (uint64_t)mib << 20;
++	uint64_t part = se.nsect * SECTOR;
++	if (off + SECTOR + KLOG_BYTES > part) {
++		printf("DRG EMMC: kernel log off: %u MiB is past the partition end\n", mib);
++		return;
++	}
++	const uint8_t *v = (const uint8_t *)(se.dma + DESC_BYTES);
++	if (read_sectors(se.first_lba + 2, 1, DESC_BYTES)) {
++		printf("DRG EMMC: kernel log off: volume header unreadable\n");
++		return;
++	}
++	if (!((v[0] == 'H' && v[1] == '+') || (v[0] == 'H' && v[1] == 'X'))) {
++		printf("DRG EMMC: kernel log off: no HFS+ volume header (0x%02x%02x)\n", v[0], v[1]);
++		return;
++	}
++	uint32_t bs = (uint32_t)v[40] << 24 | (uint32_t)v[41] << 16 | (uint32_t)v[42] << 8 | v[43];
++	uint32_t tb = (uint32_t)v[44] << 24 | (uint32_t)v[45] << 16 | (uint32_t)v[46] << 8 | v[47];
++	uint64_t vol = (uint64_t)bs * tb;
++	if (bs == 0 || vol > off) {
++		printf("DRG EMMC: kernel log off: the volume (%llu MiB) reaches %u MiB\n", vol >> 20, mib);
++		return;
++	}
++	klog_lba = se.first_lba + off / SECTOR;
++	printf("DRG EMMC: kernel log to userdata +%u MiB (LBA 0x%llx), volume %llu MiB\n", mib, klog_lba, vol >> 20);
++}
++
++static void
++klog_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	/* every 2 s for the first 5 minutes (boot), then once a minute (eMMC wear) */
++	for (uint32_t round = 0;; round++) {
++		uint64_t deadline;
++		clock_interval_to_deadline(round < 150 ? KLOG_PERIOD_MS : 60000u, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&klog_written, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++		if (klog_in_panic || drg_log_position() == klog_written) {
++			continue;
++		}
++		lck_mtx_lock(&drg_emmc_lock);
++		drg_emmc_busy = 1;
++		(void)klog_write();
++		drg_emmc_busy = 0;
++		lck_mtx_unlock(&drg_emmc_lock);
++	}
++}
++
++void drg_emmc_klog_panic(void);
++
++/* Panic path (DrgPlatformExpert): other CPUs are stopped, no locks. Polled I/O only. */
++void
++drg_emmc_klog_panic(void)
++{
++	if (!se.ready || klog_lba == 0) {
++		return;
++	}
++	if (klog_in_panic++ > 2) {
++		return;         /* nested panics: stop trying */
++	}
++	if (drg_emmc_busy) {
++		/* a transfer was in progress: reset the lines, end any open multi-block command */
++		recover_lines();
++		stop_transmission();
++		drg_emmc_busy = 0;
++	}
++	(void)klog_write();
++}
++
+ static int
+ drg_emmc_init(void)
+ {
+@@ -743,6 +886,10 @@ drg_emmc_init(void)
+ 		se.cache_on = false;
+ 	}
+ 	error = find_partition(want);
++	if (!error) {
++		se.writable = rw && user_area;
++		klog_setup();
++	}
+ 	lck_mtx_unlock(&drg_emmc_lock);
+ 	if (error) {
+ 		return error;
+@@ -750,7 +897,6 @@ drg_emmc_init(void)
+ 	if (rw && !user_area) {
+ 		printf("DRG EMMC: the user area is not confirmed; staying read-only\n");
+ 	}
+-	se.writable = rw && user_area;
+ 
+ 	se.bmajor = bdevsw_add(-1, &drg_emmc_bdevsw);
+ 	if (se.bmajor < 0) {
+@@ -766,6 +912,12 @@ drg_emmc_init(void)
+ 	devfs_make_node(makedev(se.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, mode, "remmcroot0");
+ 	se.ready = true;
+ 	printf("DRG EMMC: emmcroot0 ready, %s\n", se.writable ? "read-write" : "read-only");
++	if (klog_lba) {
++		thread_t kt;
++		if (kernel_thread_start(klog_thread, NULL, &kt) == KERN_SUCCESS) {
++			thread_deallocate(kt);
++		}
++	}
+ 	/* Nokia buttons (iokit/Kernel/arm/hid/DrgHID.cpp gets the events). */
+ 	drg_keys_init();
+ 	/* Nokia touch screen, brought up by the shim. */
+diff --git a/iokit/Kernel/arm/DrgPlatformExpert.cpp b/iokit/Kernel/arm/DrgPlatformExpert.cpp
+index 379dc37903cfef5c75da5dad1b4989a4611777a9..2fd8d7991c8693da6fa4a6294b5798d0f26eb535 100644
+--- a/iokit/Kernel/arm/DrgPlatformExpert.cpp
++++ b/iokit/Kernel/arm/DrgPlatformExpert.cpp
+@@ -161,9 +161,16 @@ hr_pon_type(uint8_t type)
+ 	}
+ }
+ 
++extern "C" void drg_emmc_klog_panic(void);     /* bsd/dev/drg_emmc.c, patch 0928 */
++
+ static int
+ drg_halt_restart(unsigned int type)
+ {
++	if (type == kPEPanicBegin || type == kPEPanicDiagnosticsDone) {
++		/* kernel log to the eMMC for TWRP: at the start of the panic, and after the panic log is saved */
++		drg_emmc_klog_panic();
++		return -1;
++	}
+ 	if (type == kPEHaltCPU) {
+ 		hr_pon_type(4);
+ 		__asm__ volatile ("dsb sy" ::: "memory");
