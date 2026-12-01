@@ -1,0 +1,23 @@
+xnu-12377 port: NEW: DRG arm64 shared region 8 GiB (was 6): the iOS 27 cache spans 0x187948000 + max slide 0x20000000; boot #6 klog: mapping at 0x2ed9a8000 failed kr=0x1
+
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index e3dec7068afd077af2e570d682fc08cbc2da20bc..609ff060e63990a8435f1e45ac3770db9d8849aa 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -703,9 +703,16 @@ vm_shared_region_create(
+ #if defined(__arm64__)
+ 		case CPU_TYPE_ARM64:
+ 			base_address = SHARED_REGION_BASE_ARM64;
++#if defined(ARM64_BOARD_CONFIG_DRG)
++			/* DRG: 8 GiB; the iOS 27 cache needs 0x187948000 + max slide 0x20000000 (iOS 27 boot #6) */
++			size = 0x200000000ULL;
++			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
++			pmap_nesting_size = 0x200000000ULL;
++#else
+ 			size = SHARED_REGION_SIZE_ARM64;
+ 			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
+ 			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
++#endif
+ 			break;
+ #else
+ 		case CPU_TYPE_I386:
