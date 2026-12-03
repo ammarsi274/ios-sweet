@@ -114,6 +114,9 @@ class Syscalls:
         t = {'recv': 0x20000 | (0x10000 if e.get('send') else 0), 'send': 0x10000, 'sonce': 0x40000,
              'pset': 0x80000, 'dead': 0x100000}[e['kind']]
         self.P.w32(self.arg(2), t); self.mret(0)
+    def mach__kernelrpc_mach_port_request_notification_trap(self):
+        import emu27_ipc as IPC
+        self.mret(IPC.request_notification(self))
     def mach__exclaves_ctl_trap(self):
         # osfmk/kern/exclaves.c: DRG config_exclaves.h NCONFIG_EXCLAVES 0 -> KERN_NOT_SUPPORTED (46)
         self.note(f'  _exclaves_ctl_trap(op {self.arg(1):#x}) -> KERN_NOT_SUPPORTED (no CONFIG_EXCLAVES on DRG)')
@@ -955,7 +958,8 @@ def _bsdthread_register(self, threadstart, wqthread, pthsize, init_data, init_si
         struct.pack_into('<Q', d, 36, E_STACK_TOP)        # stack_addr_hint = main thread stack top (arm64)
         struct.pack_into('<I', d, 44, 0)                  # pthread_mutex_default_policy: no boot-arg -> 0
         P.wr(init_data, bytes(d[:sz]))
-        self.pth = dict(threadstart=threadstart, wqthread=wqthread, pthsize=pthsize, tsd=struct.unpack_from('<I', d, 24)[0])
+        self.pth = dict(threadstart=threadstart, wqthread=wqthread, pthsize=pthsize, tsd=struct.unpack_from('<I', d, 24)[0],
+                        mts=struct.unpack_from('<I', d, 32)[0])
     # PTHREAD_FEATURE_SUPPORTED: DISPATCHFUNC|FINEPRIO|BSDTHREADCTL|SETSELF|QOS_MAINTENANCE|QOS_DEFAULT|KEVENT|WORKLOOP|COOPERATIVE_WORKQ
     return self.ret(0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40000000 | 0x40 | 0x80 | 0x100)
 
@@ -976,7 +980,7 @@ def _host_get_clock_service(self, port, body):
     """host.c host_get_clock_service -> the clock's send right (SYSTEM_CLOCK 0 / CALENDAR_CLOCK 1)."""
     clock_id = struct.unpack_from('<i', body, 8)[0]
     if clock_id not in (0, 1): return mig_reply(4)       # KERN_INVALID_ARGUMENT
-    return mig_port_reply(new_port(self))
+    return mig_port_reply(new_port(self, obj=('clock', clock_id)))
 
 MIG[206] = _host_get_clock_service
 
@@ -1030,7 +1034,9 @@ def _gettimeofday(self, tp, tzp, machp, *a):
     secs = 1796266999 + int(self.P.syscalls)              # deterministic wall clock after boot #7's reboot time
     if tp: self.P.wr(tp, struct.pack('<qi4x', secs & 0xffffffff, 0))
     if tzp: self.P.wr(tzp, struct.pack('<ii', 0, 0))
-    if machp: self.P.w64(machp, self.mu.reg_read(UC_ARM64_REG_CNTVCT_EL0) if hasattr(__import__('unicorn.arm64_const', fromlist=['x']), 'UC_ARM64_REG_CNTVCT_EL0') else 0)
+    # clock_gettimeofday_and_absolute_time: mach_absolute_time in timebase ticks (625/12 ns per tick, 19.2 MHz);
+    # the virtual uptime (uptime_ns) is the one clock every time call uses. Never 0 (mach_get_times traps on 0).
+    if machp: self.P.w64(machp, max(1, uptime_ns() * 12 // 625))
     return self.ret(0)
 
 Syscalls.sys_gettimeofday = _gettimeofday
@@ -1552,6 +1558,17 @@ def _workq_kernreturn(self, op, item, arg2, arg3, *a):
         ver, flags = struct.unpack_from('<II', cfg, 0)
         if flags or ver < 1: return self.ret(0, ENOTSUP)
         return self.ret(0)
+    if op in (0x4, 0x40, 0x100):                       # THREAD_RETURN / THREAD_KEVENT_RETURN / WORKLOOP_RETURN
+        import emu27_sched
+        err = emu27_sched.thread_return(self.P, self, op, item, arg2)
+        return self.ret(0, err)
+    if op in (0x20, 0x30):                              # QUEUE_REQTHREADS(2): workq_reqthreads(n, priority)
+        if not getattr(self, 'wq_open', False): return self.ret(0, EINVAL)
+        n, pri = arg2, arg3
+        if n <= 0: return self.ret(0, EINVAL)
+        self.__dict__.setdefault('reqthreads', []).append((n, pri))
+        self.note(f'  workq_reqthreads({n}, {pri:#x})')
+        return self.ret(0)
     raise E.Stop(f'workq_kernreturn op {op:#x} (threads): not modelled')
 
 Syscalls.sys_workq_kernreturn = _workq_kernreturn
@@ -1890,3 +1907,219 @@ def _ioctl_net(self, fd, cmd, arg, *a):
 
 _ioctl = _ioctl_net
 Syscalls.sys_ioctl = _ioctl_net
+
+
+# ---- threads (emu27_sched.py) ---------------------------------------------------------------------------------
+
+Syscalls.sys___disable_threadsignal = lambda self, *a: self.ret(0)   # kern_sig.c: sets uu_flag bits, returns 0
+
+
+def _bsdthread_terminate(self, stackaddr, size, kthport, sem, *a):
+    """drg_libpthread kern_support.c _bsdthread_terminate: main thread stack -> REUSABLE + PROT_NONE (trunc page
+    of size-1), other threads' stacks deallocated; semaphore signal (not modelled if given); thread ends."""
+    P = self.P
+    if size and stackaddr:
+        if P.cur['kind'] == 'main':
+            fs = (size - 1) & ~0x3fff
+            if fs: P.mu.mem_protect(stackaddr, fs, 0)
+        else:
+            P.unmap(stackaddr, stackaddr + size)
+    if sem and sem == (sem & 0xffffffff) and (sem & 3) == 3:
+        raise E.Stop(f'bsdthread_terminate with semaphore port {sem:#x}: not modelled')
+    if sem:                                              # pthread_shims.c: aligned value = ulock joiner address
+        P.__dict__.setdefault('joined', set()).add(sem)
+        for t in P.threads:
+            if t['state'] == 'blocked' and t.get('ulock') == sem:
+                raise E.Stop(f'bsdthread_terminate wakes a joiner on {sem:#x}: not modelled')
+    P.cur['state'] = 'dead'
+    raise E.Switch('terminated (bsdthread_terminate)')
+
+Syscalls.sys_bsdthread_terminate = _bsdthread_terminate
+Syscalls.sys___bsdthread_terminate = _bsdthread_terminate
+
+
+def _bsdthread_create(self, func, funcarg, stack, pthread, flags, *a):
+    """drg_libpthread kern_support.c _bsdthread_create: EINVAL unless registered and PTHREAD_START_CUSTOM
+    (0x01000000); TSD base = pthread + tsd_offset (TSD_BASE_SET 0x10000000 added to flags); registers
+    pc=threadstart x0=pthread x1=port x2=func x3=arg x4=stack x5=flags sp=stack; SUSPENDED (0x20000000) is
+    stripped and the thread is not resumed; the port is copied into the TSD slot mach_thread_self_offset."""
+    P = self.P
+    flags &= 0xffffffff
+    if not getattr(self, 'pth', None): return self.ret(0, EINVAL)
+    port = self.space.add('send', obj=('thread', P.next_tid), type='KOBJECT')
+    if not flags & 0x01000000: return self.ret(0, EINVAL)
+    suspended = bool(flags & 0x20000000)
+    tsd = self.pth.get('tsd', 0)
+    if tsd: flags |= 0x10000000
+    flags &= ~0x20000000
+    if flags & 0x02000000: raise E.Stop('bsdthread_create PTHREAD_START_SETSCHED: not modelled')
+    cur = self.mu.context_save()
+    from unicorn.arm64_const import UC_ARM64_REG_FP, UC_ARM64_REG_LR, UC_ARM64_REG_NZCV
+    for i in range(29): self.mu.reg_write(X[i], 0)
+    for r in (UC_ARM64_REG_FP, UC_ARM64_REG_LR, UC_ARM64_REG_NZCV): self.mu.reg_write(r, 0)
+    for i, v in enumerate((pthread, port, func, funcarg, stack, flags)): self.mu.reg_write(X[i], v)
+    self.mu.reg_write(UC_ARM64_REG_SP, stack)
+    self.mu.reg_write(UC_ARM64_REG_PC, self.pth['threadstart'])
+    if tsd: self.mu.reg_write(UC_ARM64_REG_TPIDRRO_EL0, pthread + tsd)
+    ctx = self.mu.context_save()
+    self.mu.context_restore(cur)
+    if tsd and self.pth.get('mts'):
+        P.w64(pthread + tsd + self.pth['mts'], port)
+    t = dict(tid=P.next_tid, kind='pthread', state='suspended' if suspended else 'ready', port=port, ctx=ctx)
+    P.next_tid += 1
+    P.threads.append(t)
+    self.note(f'  bsdthread_create func {P.where(func)} -> thread {t["tid"]} port {port:#x}{" (suspended)" if suspended else ""}')
+    return self.ret(pthread)
+
+Syscalls.sys_bsdthread_create = _bsdthread_create
+
+
+# ---- time: one virtual clock. uptime = host monotonic time since the emulator started + time skipped while
+# every thread slept (the scheduler advances it); calendar = kern.boottime + uptime.
+import time as _time
+_T0 = _time.monotonic()
+VSKIP = [0]
+
+def uptime_ns(self=None):
+    return int((_time.monotonic() - _T0) * 1e9) + VSKIP[0]
+
+
+def _clock_get_time(self, port, body):
+    """clock_oldops.c clock_get_time: SYSTEM_CLOCK rtclock_gettime (uptime), CALENDAR_CLOCK calend_gettime;
+    mach_timespec_t {unsigned tv_sec; int tv_nsec}."""
+    e = self.space.lookup(port)
+    if not e or not (isinstance(e.get('obj'), tuple) and e['obj'][0] == 'clock'): return mig_reply(4)
+    ns = uptime_ns()
+    if e['obj'][1] == 1:
+        ns += 1796266999 * 10**9
+    return mig_reply(0, ns // 10**9 & 0xffffffff, ns % 10**9)
+
+MIG[1000] = _clock_get_time
+
+
+def _clock_sleep_trap(self):
+    """clock_oldops.c clock_sleep_trap: clock 0/NULL = SYSTEM (others KERN_FAILURE); check_time: nsec >= 1e9 ->
+    KERN_INVALID_VALUE; relative (TIME_RELATIVE 1) or absolute (TIME_ABSOLUTE 0); already due -> returns now;
+    else the thread blocks until the alarm. Wakeup time copied out when not INVALID_ARGUMENT/FAILURE."""
+    P = self.P
+    name, typ, sec, nsec, wake_addr = [self.arg(i) for i in range(5)]
+    name &= 0xffffffff; sec = sec & 0xffffffff; nsec = nsec & 0xffffffff
+    if name:
+        e = self.space.lookup(name)
+        if not e or not (isinstance(e.get('obj'), tuple) and e['obj'][0] == 'clock'): return self.mret(4)
+        if e['obj'][1] != 0: return self.mret(5)
+    if nsec >= 10**9: return self.mret(18)
+    now = uptime_ns()
+    due = (now if (typ & 0xffffffff) == 1 else 0) + sec * 10**9 + nsec
+    if due <= now:
+        P.w32(wake_addr, now // 10**9); P.w32(wake_addr + 4, now % 10**9)
+        return self.mret(0)
+    P.cur.update(state='blocked', wait=f'clock_sleep until {due / 1e9:.1f}s', wake_ns=due, wake_addr=wake_addr)
+    raise E.Switch(f'clock_sleep {(due - now) / 1e9:.1f}s')
+
+Syscalls.mach_clock_sleep_trap = _clock_sleep_trap
+
+
+def _semwait_signal_nocancel(self, cond, mutex, timeout, relative, tv_sec, tv_nsec, *a):
+    """kern_sig.c __semwait_signal_nocancel: mutex 0 + timeout -> semaphore_timedwait_trap_internal; a semaphore
+    with count > 0 is taken at once (0); else the thread waits: timeout -> ETIMEDOUT (60). tv_sec beyond 32 bits
+    is truncated to 0xffffffff (EINTR on success). Absolute timeouts use nanotime (calendar)."""
+    P = self.P
+    cond &= 0xffffffff
+    semas = self.__dict__.setdefault('semas', {})
+    if cond not in semas: raise E.Stop(f'__semwait_signal on {cond:#x}: not a modelled semaphore')
+    if mutex & 0xffffffff: raise E.Stop('__semwait_signal with a mutex semaphore: not modelled')
+    if semas[cond] > 0:
+        semas[cond] -= 1
+        return self.ret(0)
+    if not timeout: raise E.Stop(f'__semwait_signal without timeout on {cond:#x}: wait forever not modelled')
+    sec = 0xffffffff if tv_sec >> 32 else tv_sec
+    now = uptime_ns()
+    if relative:
+        due = now + sec * 10**9 + (tv_nsec & 0xffffffff)
+    else:
+        cal = now + 1796266999 * 10**9
+        due = now + max(0, sec * 10**9 + (tv_nsec & 0xffffffff) - cal)
+    P.cur.update(state='blocked', wait=f'semwait {cond:#x} until {due / 1e9:.1f}s', wake_ns=due, wake_addr=None,
+                 wake_bsd_err=60, sema=cond)
+    raise E.Switch(f'__semwait_signal {cond:#x} for {(due - now) / 1e9:.1f}s')
+
+Syscalls.sys___semwait_signal_nocancel = _semwait_signal_nocancel
+
+
+def _sigsuspend_nocancel(self, mask, *a):
+    """kern_sig.c sigsuspend_nocancel: sets the thread mask, waits until a signal is delivered (EINTR).
+    No signal source is modelled yet, so the thread stays blocked."""
+    self.P.cur.update(state='blocked', wait='sigsuspend', sigmask=mask & 0xffffffff)
+    raise E.Switch('sigsuspend')
+
+Syscalls.sys_sigsuspend_nocancel = _sigsuspend_nocancel
+
+
+def _host_get_exception_ports(self, port, body):
+    """ipc_host.c host_get_exception_ports + host_priv_server.c reply: 32 port descriptors (disp 17), NDR,
+    masksCnt, masks[], behaviors[], flavors[] (trimmed to masksCnt). Host exception actions at boot: port NULL,
+    behavior 0, flavor 0 (ipc_host.c init); entries with equal (port, behavior, flavor) share a mask."""
+    mask = struct.unpack_from('<I', body, 8)[0]
+    if mask & ~0x3ffe: return mig_reply(4)                # EXC_MASK_VALID (exceptions 1..13)
+    acts = self.__dict__.setdefault('host_exc', {})
+    out = []
+    for i in range(1, 14):
+        if mask & (1 << i):
+            a = acts.get(i, (0, 0, 0))
+            for o in out:
+                if o[1:] == a:
+                    o[0] |= 1 << i; break
+            else:
+                out.append([1 << i, *a])
+    b = struct.pack('<I', 32)
+    for i in range(32):
+        b += struct.pack('<IIHBB', out[i][1] if i < len(out) else 0, 0, 0, 17, 0)
+    b += NDR + struct.pack('<I', len(out))
+    b += b''.join(struct.pack('<I', o[0]) for o in out)
+    b += b''.join(struct.pack('<i', o[2]) for o in out)
+    b += b''.join(struct.pack('<i', o[3]) for o in out)
+    self.note(f'  host_get_exception_ports({mask:#x}) -> {[(hex(o[0]), o[1]) for o in out]}')
+    return (b,)
+
+MIG[415] = _host_get_exception_ports
+
+
+def _host_set_exception_ports(self, port, body):
+    """ipc_host.c host_set_exception_ports: set_exception_ports_validation (mask within EXC_MASK_VALID; for a valid
+    port the behavior must be DEFAULT/STATE/STATE_IDENTITY/(STATE_)IDENTITY_PROTECTED and the port a valid
+    exception port; flavor ARM_THREAD_STATE etc.; IDENTITY_PROTECTED/BACKTRACE need MACH_EXCEPTION_CODES;
+    set_exception_behavior_allowed: protected behaviors pass); no DRG MAC hook."""
+    nm, _, _, disp, typ = struct.unpack_from('<IIHBB', body, 4)
+    mask, beh, flavor = struct.unpack_from('<IiI', body, 4 + 12 + 8)
+    if mask & ~0x3ffe: return mig_reply(4)
+    base = beh & ~0xe0000000 & 0xffffffff
+    if nm:
+        if base not in (1, 2, 3, 4, 5): return mig_reply(4)
+        raise E.Stop(f'host_set_exception_ports with port {nm:#x}: ipc_is_valid_exception_port not modelled')
+    if flavor not in (0, 1, 2, 6, 7, 8, 9, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28):
+        raise E.Stop(f'host_set_exception_ports flavor {flavor}: check VALID_THREAD_STATE_FLAVOR')
+    if (base == 4 or beh & 0x20000000) and not beh & 0x80000000: return mig_reply(4)
+    acts = self.__dict__.setdefault('host_exc', {})
+    for i in range(1, 14):
+        if mask & (1 << i): acts[i] = (nm, beh, flavor)
+    self.note(f'  host_set_exception_ports({mask:#x}, port {nm:#x}, behavior {beh & 0xffffffff:#x}, flavor {flavor})')
+    return mig_reply(0)
+
+MIG[414] = _host_set_exception_ports
+
+
+def _posix_spawn_probe(self, pidp, path, adesc, argv, envp, *a):
+    """Stop with the request decoded (path, argv, _posix_spawn_args_desc sizes) before posix_spawn is modelled."""
+    P = self.P
+    p = P.cstr(path)
+    args = []
+    if argv:
+        for i in range(32):
+            x = P.r64(argv + 8 * i)
+            if not x: break
+            args.append(P.cstr(x, 256))
+    d = P.rd(adesc, 0x80) if adesc else b''
+    raise E.Stop(f'posix_spawn("{p}", argv {args}) adesc {d[:0x80].hex()}: not modelled')
+
+Syscalls.sys_posix_spawn = _posix_spawn_probe

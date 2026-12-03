@@ -239,3 +239,179 @@ def kevent_internal(S, kq, changelist, nchanges, eventlist, nevents, flags):
         if not (flags & KEVENT_FLAG_IMMEDIATE):
             raise E.Stop(f'kevent: blocking scan on {kq.kind} kq (thread would wait): needs the scheduler')
     return error, noutputs
+
+
+# ---- f_process: build the delivered kevent (knote_fill_kevent_with_sdata: the saved kevent, xflags 0) -------
+
+def _fill(kn, data=None):
+    kev = dict(ident=kn['ident'], filter=kn['filter'], flags=kn['flags'], qos=kn['qos'], udata=kn['udata'],
+               fflags=kn.get('fflags_cur', 0), xflags=0, data=kn['sdata'] if data is None else data,
+               ext=list(kn['ext']))
+    return kev
+
+
+def user_process(S, kq, kn):
+    """filt_userprocess: if hook32: kevent with sdata, fflags = sfflags; EV_CLEAR resets hook32."""
+    if not kn.get('hook32'):
+        return None
+    kev = _fill(kn)
+    kev['fflags'] = kn['sfflags']
+    if kn['flags'] & EV_CLEAR:
+        kn['hook32'] = 0
+    return kev
+
+
+def workloop_process(S, kq, kn):
+    """filt_wlprocess (thread request knote, no owner): kevent with data 0, fflags = sfflags; EV_CLEAR (set at
+    attach) consumes the activation."""
+    kev = _fill(kn, 0)
+    kev['fflags'] = kn['sfflags']
+    if key_of(kq, kn) in kq.active:
+        kq.active.remove(key_of(kq, kn))
+    return kev
+
+
+def key_of(kq, kn):
+    for k, v in kq.knotes.items():
+        if v is kn:
+            return k
+    return None
+
+
+PROCESS = {-10: user_process, -17: workloop_process}
+
+
+def machport_process(S, kq, kn, ctx=None):
+    """filt_machportprocess: kevent from the knote with data 0, ext[3] 0. MACH_RCV_MSG in sfflags: receive the
+    first message now (never wait); with ext[1] == 0 the buffer is the kevent data area (STACK_DATA: carved from
+    the top down, ext[0] = its address). ext[1] = size + trailer, fflags = MACH_MSG_SUCCESS, data 0.
+    Without MACH_RCV_MSG: data = the receiving port's name (MACH_RCV_LARGE probe)."""
+    import emu27_ipc as IPC
+    kev = _fill(kn, 0)
+    kev['ext'][3] = 0
+    if kev['flags'] & EV_EOF:
+        return kev
+    name = kn['ident'] & 0xffffffff
+    ent = S.space.lookup(name)
+    src = None
+    if ent and ent['kind'] == 'recv' and ent['msgs']:
+        src = name
+    elif ent and ent['kind'] == 'pset':
+        for m in ent.get('members', []):
+            me = S.space.lookup(m)
+            if me and me['msgs']:
+                src = m; break
+    if src is None:
+        k = key_of(kq, kn)
+        if k in kq.active: kq.active.remove(k)
+        return None                                       # MACH_RCV_TIMED_OUT: no event
+    se = S.space.lookup(src)
+    if not (kn['sfflags'] & 0x2):
+        kev['data'] = src
+        return kev
+    msg = se['msgs'][0]
+    img, size = IPC.copyout_message(S, src, msg, (kn['sfflags'] >> 24) & 0xf)
+    addr, maxsz = kn['ext'][0], kn['ext'][1]
+    if maxsz == 0:
+        if ctx is None: raise E.Stop('machport direct receive outside a workq kevent: not modelled')
+        maxsz = ctx['resid']
+    if len(img) > maxsz:
+        raise E.Stop(f'machport receive of {len(img)} bytes > {maxsz}: MACH_RCV_TOO_LARGE path not modelled')
+    se['msgs'].pop(0)
+    if kn['ext'][1] == 0:
+        ctx['resid'] -= len(img)
+        addr = ctx['out'] + ctx['resid']
+    S.P.wr(addr, img)
+    kev['ext'][0], kev['ext'][1], kev['ext'][2] = addr, len(img), 0
+    kev['fflags'], kev['data'] = 0, 0
+    if not se['msgs']:
+        k = key_of(kq, kn)
+        if k in kq.active: kq.active.remove(k)
+    S.note(f'  [ipc] received message id {msg["id"]:#x} from {src:#x} into {addr:#x} ({len(img)} bytes)')
+    return kev
+
+
+PROCESS[-8] = machport_process
+
+
+# ---- EVFILT_TIMER (filt_timervalidate / filt_timerattach / filt_timertouch / filt_timerprocess) -------------
+def ticks_now():
+    import emu27_sys
+    return max(1, emu27_sys.uptime_ns() * 12 // 625)      # timebase 625/12
+
+
+def _timer_params(kev):
+    unit = kev['fflags'] & (0x1 | 0x2 | 0x4 | 0x100)
+    mult = {0x1: 10**9, 0x2: 10**3, 0x4: 1, 0x100: 0, 0: 10**6}.get(unit)
+    if mult is None:
+        return EINVAL, None
+    data = kev['data'] & (2**64 - 1)
+    now = ticks_now()
+    if kev['fflags'] & 0x8:                               # NOTE_ABSOLUTE
+        if mult == 0:
+            deadline = data
+        else:
+            cal_ns = data * mult
+            now_cal = now * 625 // 12 + 1796266999 * 10**9
+            deadline = now + max(0, cal_ns - now_cal) * 12 // 625
+        return 0, dict(deadline=deadline, interval=0)
+    interval = data if mult == 0 else data * mult * 12 // 625
+    return 0, dict(deadline=now + interval, interval=interval)
+
+
+def timer_attach(S, kq, kn, kev):
+    err, prm = _timer_params(kev)
+    if err:
+        kn['err'] = err; return False
+    kn.update(prm)
+    kn['flags'] |= EV_CLEAR
+    if kn['sfflags'] & 0x8:
+        kn['flags'] |= EV_ONESHOT
+    kn['fired'] = 0
+    return kn['deadline'] <= ticks_now()
+
+
+def timer_touch(S, kq, kn, kev):
+    """filt_timertouch: new parameters (EV_ERROR on invalid), re-armed; fflags/data replaced."""
+    err, prm = _timer_params(kev)
+    if err:
+        kev['flags'] |= EV_ERROR; kev['data'] = err; return False
+    kn['sfflags'], kn['sdata'] = kev['fflags'], kev['data']
+    kn.update(prm)
+    kn['fired'] = 0
+    return kn['deadline'] <= ticks_now()
+
+
+def timer_process(S, kq, kn, ctx=None):
+    """filt_timerprocess: data = number of expirations (1 for a one-shot)."""
+    now = ticks_now()
+    if kn['deadline'] > now:
+        return None
+    n = 1 + ((now - kn['deadline']) // kn['interval'] if kn['interval'] else 0)
+    kev = _fill(kn, n)
+    if kn['interval']:
+        kn['deadline'] += n * kn['interval']
+    return kev
+
+
+ATTACH[-7] = timer_attach
+TOUCH[-7] = timer_touch
+PROCESS[-7] = timer_process
+
+
+def fire_timers(S):
+    """Activate timer knotes whose deadline has passed (filt_timerexpire)."""
+    now = ticks_now()
+    kqs = ([S.kqwq] if getattr(S, 'kqwq', None) else []) + list(getattr(S, 'workloops', {}).values())
+    for kq in kqs:
+        for k, kn in kq.knotes.items():
+            if kn['filter'] == -7 and not kn['disabled'] and kn['deadline'] <= now and k not in kq.active:
+                kq.active.append(k)
+                S.note(f'  [time] timer fires: {kq.kind} {desc(kn)}')
+
+
+def next_timer(S):
+    kqs = ([S.kqwq] if getattr(S, 'kqwq', None) else []) + list(getattr(S, 'workloops', {}).values())
+    ds = [kn['deadline'] for kq in kqs for k, kn in kq.knotes.items()
+          if kn['filter'] == -7 and not kn['disabled'] and k not in kq.active]
+    return min(ds) if ds else None

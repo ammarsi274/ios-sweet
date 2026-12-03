@@ -99,6 +99,11 @@ def cd_code_limit(blob, sig_off):
 class Stop(Exception):
     pass
 
+class Switch(Exception):
+    """Raised by a syscall handler when the current thread blocks, parks or exits: the scheduler picks the
+    next thread (emu27_sched.py)."""
+    pass
+
 class Proc:
     def __init__(self, a):
         self.a = a
@@ -379,6 +384,8 @@ def main():
         if no == 2:                                       # svc: PC is after the svc
             try:
                 S.dispatch()
+            except Switch as e:
+                P.switch = str(e); uc.emu_stop()
             except Stop as e:
                 P.stop_reason = str(e); uc.emu_stop()
             except UcError as e:
@@ -420,6 +427,9 @@ def main():
     mu.hook_add(UC_HOOK_MEM_INVALID, on_unmapped)
     P.stop_reason = None
     P.resume = False
+    P.switch = None
+    import emu27_sched
+    emu27_sched.init(P, S)
     t0 = time.time()
     pc = pc0
     while True:
@@ -432,6 +442,14 @@ def main():
                 continue
             if not P.stop_reason:
                 P.stop_reason = f'unicorn: {e} pc={mu.reg_read(UC_ARM64_REG_PC):#x} {P.where(mu.reg_read(UC_ARM64_REG_PC))}'
+        if P.switch and not P.stop_reason:
+            why, P.switch = P.switch, None
+            try:
+                pc = emu27_sched.next_thread(P, S, why)
+            except Stop as e:
+                P.stop_reason = str(e)
+                break
+            continue
         break
     print(f'\n=== stopped after {time.time() - t0:.1f} s, {P.syscalls} syscalls: {P.stop_reason}')
     regs = [mu.reg_read(getattr(__import__("unicorn.arm64_const", fromlist=["x"]), f"UC_ARM64_REG_X{i}")) for i in range(29)]
