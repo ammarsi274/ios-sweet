@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
-List every image's code sections (__TEXT,__text / __auth_stubs / __stubs) in a dyld shared cache, as
-"file offset size image" lines, for insn_census.c. Our own parser of the documented cache/Mach-O layout:
+List every image's code sections in a dyld shared cache, as "file offset size image" lines, for insn_census.c.
+Code = any section with S_ATTR_PURE_INSTRUCTIONS (0x80000000) or S_ATTR_SOME_INSTRUCTIONS (0x400), in any
+segment (iOS 27 boot #7: libsystem_platform's __TEXT,__resolver_help holds `braaz x16`; the first version of this
+tool listed only __text/__auth_stubs/__stubs by name and missed it). --extra: only the sections the old
+name list missed. Our own parser of the documented cache/Mach-O layout:
 dyld_cache_header mappingOffset/Count at 0x10/0x14 (32-byte entries: addr, size, fileOffset, maxProt, initProt),
 images at 0x1c0/0x1c4 (imagesOffset/Count, 32-byte entries: address, modTime, inode, pathFileOffset, pad), falling
 back to 0x18/0x1c in older caches. Subcache files carry their own mapping tables.
-  dsc_code_ranges.py CACHE_DIR BASENAME > ranges.txt
+  dsc_code_ranges.py CACHE_DIR BASENAME [--extra] > ranges.txt
 """
 import glob, os, struct, sys
 
 d, base = sys.argv[1], sys.argv[2]
+extra = '--extra' in sys.argv[3:]
+OLD = (b'__text', b'__auth_stubs', b'__stubs')
 files = [f for f in sorted(glob.glob(os.path.join(d, base + '*')))
          if not f.endswith(('.symbols', '.atlas', '.map')) and '.dyldlinkedit' not in f]
 maps = []   # (addr, size, path, fileoff)
@@ -68,16 +73,19 @@ for (a, *_), name in zip(imgs, names):
     i = 0
     for _ in range(ncmds):
         cmd, cl = struct.unpack_from('<II', lc, i)
-        if cmd == 0x19 and lc[i + 8:i + 24].rstrip(b'\0') == b'__TEXT':
+        if cmd == 0x19:
             ns = struct.unpack_from('<I', lc, i + 64)[0]
             for k in range(ns):
                 b = i + 72 + k * 80
                 sn = lc[b:b + 16].rstrip(b'\0')
-                if sn in (b'__text', b'__auth_stubs', b'__stubs'):
+                seg = lc[b + 16:b + 32].rstrip(b'\0')
+                flags = struct.unpack_from('<I', lc, b + 64)[0]
+                old = seg == b'__TEXT' and sn in OLD
+                if flags & 0x80000400 and not (extra and old):
                     sa, ss = struct.unpack_from('<QQ', lc, b + 32)
                     p, o = where(sa)
                     if p:
-                        print(p, o, ss, name)
+                        print(p, o, ss, name, (seg + b',' + sn).decode())
                         total += ss
         i += cl
 print(f'# {len(names)} images, {total} bytes of code', file=sys.stderr)
