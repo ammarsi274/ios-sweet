@@ -289,7 +289,19 @@ def main():
     ap.add_argument('--cache-dir', help='use this cache directory instead of the root image copy (e.g. /root/dsc27q)')
     ap.add_argument('--trace-syscalls', action='store_true')
     ap.add_argument('--cpufamily', type=lambda x: int(x, 0), default=None)
+    ap.add_argument('--exe', default='/sbin/launchd', help='executable to run (a spawned child when not launchd)')
+    ap.add_argument('--arg', action='append', default=None, help='argv[1..] for --exe (repeat)')
+    ap.add_argument('--pid', type=int, default=None, help='pid (default 1 for launchd, else 100)')
+    ap.add_argument('--ppid', type=int, default=None)
+    ap.add_argument('--pidversion', type=int, default=None, help='p_idversion (launchd 1: fork 0, exec 1)')
+    ap.add_argument('--root-rw', action='store_true', help='the root was already remounted rw (after mount -P 1)')
+    ap.add_argument('--fork-as', choices=['parent', 'child'], default='parent', help='which side of fork() to follow')
+    ap.add_argument('--sr-file', default='/root/emu-sr.pkl', help='launchd saves its map_and_slide request here; a child replays it')
     a = ap.parse_args()
+    a.child = a.exe != '/sbin/launchd'
+    if a.pid is None: a.pid = 100 if a.child else 1
+    if a.ppid is None: a.ppid = 1 if a.child else 0
+    if a.pidversion is None: a.pidversion = 1 if not a.child else 0
     P = Proc(a)
     mu = P.mu
 
@@ -320,7 +332,7 @@ def main():
         P.images.append((lo + slide, hi + slide, name))
         return lo + slide, entry, hp
 
-    main_mh, _, main_host = load('/sbin/launchd', 0x4000, 'launchd')
+    main_mh, _, main_host = load(a.exe, 0x4000, a.exe.split('/')[-1])
     dyld_slide = 0x100800000 - 0
     dyld_mh, dyld_entry, dyld_host = load('/usr/lib/dyld', dyld_slide, 'dyld')
 
@@ -328,8 +340,8 @@ def main():
     STACK_TOP, STACK_SIZE = 0x16fe00000, 0x800000
     P.map_anon(STACK_TOP - STACK_SIZE, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE, 'stack')
     sm, dm = os.stat(main_host), os.stat(dyld_host)
-    P.inodes[(sm.st_dev & 0xffffffff, sm.st_ino)] = '/sbin/launchd'
-    P.inodes[(dm.st_dev & 0xffffffff, dm.st_ino)] = '/usr/lib/dyld'
+    P.inodes[(0x01000000, sm.st_ino)] = a.exe          # root fs device makedev(1, 0) (emu27_sys.ROOT_DEV)
+    P.inodes[(0x01000000, dm.st_ino)] = '/usr/lib/dyld'
     # exec_add_apple_strings: executable_cdhash (ubc_cs_getcdhash: first 20 bytes of the CodeDirectory hash) and
     # executable_boothash = SHA-256(salt, boot session uuid, cdhash)[:20] (salt and uuid are per boot: fixed here)
     import hashlib
@@ -346,14 +358,14 @@ def main():
     htype = lb[cd + 37]
     cdhash = (hashlib.sha256 if htype == 2 else hashlib.sha1)(lb[cd:cd + cdlen]).digest()[:20]
     boothash = hashlib.sha256(b'emu27-salt' + b'00000000-0000-0000-0000-000000000000\0' + cdhash).digest()[:20]
-    argv = ['/sbin/launchd']
+    argv = [a.exe.split('/')[-1] if a.child else a.exe] + (a.arg or [])
     envp = []
-    apple = ['executable_path=/sbin/launchd',
+    apple = [f'executable_path={a.exe}',
              f'pfz=0x{0xffffff000:x}' if False else 'pfz=0xfffffc000',
              'stack_guard=0x6c0a2b3e4d5f6000', 'malloc_entropy=0x1122334455667788,0x99aabbccddeeff00',
              'ptr_munge=0x0f1e2d3c4b5a6978',
              f'main_stack=0x{STACK_TOP:x},0x{STACK_SIZE:x},0x{STACK_TOP - STACK_SIZE:x},0x0',
-             f'executable_file=0x{sm.st_dev & 0xffffffff:x},0x{sm.st_ino:x}', f'dyld_file=0x{dm.st_dev & 0xffffffff:x},0x{dm.st_ino:x}',
+             f'executable_file=0x1000000,0x{sm.st_ino:x}', f'dyld_file=0x1000000,0x{dm.st_ino:x}',
              f'executable_cdhash={cdhash.hex()}', f'executable_boothash={boothash.hex()}',
              'th_port=0x103', 'security_config=0x0']
     strs = b''
@@ -378,6 +390,14 @@ def main():
     emu27_sys.E = sys.modules[__name__]      # one Stop class whether run as __main__ or imported
     from emu27_sys import Syscalls
     S = Syscalls(P)
+    if a.child:
+        S.replay_shared_region(a.sr_file)   # the child is exec'd into the existing region
+        S.child_fds()
+        import emu27_sys as _s0
+        _s0.load_state(S, a.pid)
+    if a.root_rw:
+        import emu27_sys as _s
+        _s.ROOT_MNT.update(flags=0x1480d000, **{'from': b'/dev/emmcroot0'})
 
     def on_intr(uc, no, _):
         pc = uc.reg_read(UC_ARM64_REG_PC)

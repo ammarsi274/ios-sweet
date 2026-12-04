@@ -201,9 +201,27 @@ def next_thread(P, S, why):
     log(S, f'thread {cur["tid"]} ({cur["kind"]}) {why}')
     for t in P.threads:
         if t['state'] == 'ready' and 'ctx' in t:
-            return resume(P, t)
+            pc = resume(P, t)
+            if 'wake_ret' in t:                          # result of the syscall it slept in
+                v, err = t.pop('wake_ret')
+                S.ret(v, err)
+            return pc
     KQ.fire_timers(S)
     req = pick_request(P, S)
+    if req is None:                                      # resumed children finish while launchd waits
+        import emu27_sys
+        for pid, c in list(getattr(S, 'children', {}).items()):
+            if c['state'] == 'running' and not c['suspended']:
+                emu27_sys.child_exits(S, pid)
+        for t in P.threads:
+            if t['state'] == 'ready' and 'ctx' in t:
+                pc = resume(P, t)
+                if 'wake_ret' in t:
+                    v, err = t.pop('wake_ret')
+                    S.ret(v, err)
+                log(S, f'thread {t["tid"]} wakes')
+                return pc
+        req = pick_request(P, S)
     if req is None:
         sleepers = [t for t in P.threads if t['state'] == 'blocked' and 'wake_ns' in t]
         nt = KQ.next_timer(S)

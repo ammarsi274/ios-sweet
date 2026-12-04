@@ -87,9 +87,14 @@ def unserialize_binary(buf):
 
 def copy_matching_service(S, d):
     """IOService::copyMatchingService for the keys modelled: IOProviderClass (class chain)."""
-    keys = set(d) - {'IOProviderClass'}
+    keys = set(d) - {'IOProviderClass', 'BSD Name'}
     if keys:
         raise E.Stop(f'IOKit matching keys {sorted(keys)} not modelled: {d}')
+    if 'BSD Name' in d:
+        # only IOMedia-style objects carry "BSD Name"; no DRG driver publishes one (drg_emmc.c is a BSD bdevsw
+        # driver; grep of bsd/dev/drg*, iokit/Kernel/arm/Drg*: no kIOBSDNameKey) -> nothing matches
+        hits = [s for s in SERVICES if s['props'].get('BSD Name') == d['BSD Name']]
+        return hits[0] if hits else None
     want = d.get('IOProviderClass')
     for s in SERVICES:
         if want in s['classes']:
@@ -103,3 +108,32 @@ def service_port(S, svc):
     if svc['name'] not in names:
         names[svc['name']] = S.space.add('send', obj=('io', svc['name']), type='KOBJECT')
     return names[svc['name']]
+
+
+# ---- IODeviceTree plane: the ADT the phone boots (tools/drg-make-boot27.sh -> /root/boot27-N/adt.bin) -------
+ADT_FILE = '/root/boot27-7/adt.bin'
+_adt = []
+
+
+def adt_root():
+    if not _adt:
+        import sys
+        sys.path.insert(0, '/mnt/f/Nokia-HackiOs/ios-sweet/tools')
+        import adt
+        _adt.append(adt.parse(adt.load(ADT_FILE))[0])
+    return _adt[0]
+
+
+def adt_lookup(path):
+    """IORegistryEntry::fromPath("IODeviceTree:/a/b") over the ADT node names (root = the device-tree root).
+    Returns the node or None."""
+    if not path.startswith('IODeviceTree:'):
+        return False                                     # other planes: not modelled
+    rest = path[len('IODeviceTree:'):]
+    node = adt_root()
+    for comp in [c for c in rest.split('/') if c]:
+        nxt = [c for c in node.children if c.name == comp or c.name.split('@')[0] == comp]
+        if not nxt:
+            return None
+        node = nxt[0]
+    return node
