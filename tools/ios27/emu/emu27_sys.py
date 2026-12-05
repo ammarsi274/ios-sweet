@@ -170,6 +170,10 @@ class Syscalls:
     def sys_thread_selfid(self, *a): return self.ret(0x100)
 
     def sys_exit(self, code, *a):
+        for a_, size, parent in getattr(self, 'shared_maps', []):    # shared named-entry pages, for the parent
+            self.P.mu.mem_protect(a_, size, 3)
+            open(f'/root/emu-shared-{parent:#x}.bin', 'wb').write(self.P.rd(a_, size))
+            self.note(f'  [exit] shared pages {parent:#x}+{size:#x} saved for the parent')
         raise E.Stop(f'exit({code})')
 
     def sys_terminate_with_payload(self, pid, ns, code, payload, plen, reason, *a):
@@ -378,6 +382,8 @@ class Syscalls:
         if o is None: return self.ret(0, EBADF)
         if cmd in (1, 2):                                # F_GETFD / F_SETFD
             return self.ret(0)
+        if cmd == 3 and 'oflags' in o:                   # F_GETFL: OFLAGS(f_flag), f_flag = FFLAGS(oflags) & FMASK
+            return self.ret(o['oflags'] & (0x3 | 0x8 | 0x40 | 0x80 | 0x400000 | 0x4))
         if cmd == 50:                                    # F_GETPATH
             P.wr(arg, o['path'].encode() + b'\0'); return self.ret(0)
         if cmd == 48:                                    # F_NOCACHE
@@ -463,7 +469,20 @@ class Syscalls:
             if cs > pos: P.mu.mem_protect(pos, cs - pos, uprot)
             pos = max(pos, ce)
 
-    def sys_madvise(self, *a): return self.ret(0)
+    def sys_madvise(self, addr, size, advice, *a):
+        """kern_mman.c madvise -> mach_vm_behavior_set. MADV_ZERO (11) = VM_BEHAVIOR_ZERO -> vm_map_zero: the
+        pages read back as zeros (16 KiB map pages = hardware pages, so it is supported; unmapped holes are not
+        touched here). MADV_NORMAL..MADV_CAN_REUSE (0-9) keep the contents in this model (FREE_REUSABLE may
+        discard, keeping is a valid outcome). Advice outside the switch -> EINVAL."""
+        advice &= 0xffffffff
+        if advice == 11:
+            s, e = addr & ~0x3fff, (addr + size + 0x3fff) & ~0x3fff
+            for m in self.P.overlaps(s, e):
+                a_, b_ = max(s, m[0]), min(e, m[1])
+                self.P.mu.mem_write(a_, bytes(b_ - a_))
+            return self.ret(0)
+        if advice > 11 or advice == 10: return self.ret(0, EINVAL if advice > 11 else ENOTSUP)
+        return self.ret(0)
 
     # ------------------------------------------------------------ code signing
     def sys_csops(self, pid, ops, addr, size, *a):
@@ -729,8 +748,32 @@ Syscalls.sys___mac_syscall = _mac_syscall
 SYSCTL = {}          # tuple(mib) or name -> bytes
 
 
+def _necp_drop_dest_write(self, old, oldlenp, new, newlen):
+    """necp.c sysctl_handle_necp_drop_dest_level with a new value: root passes the privilege check; newlen must be
+    sizeof(struct necp_drop_dest_policy) (EINVAL); sysctl_io_opaque copies the old value out, the new one in;
+    unchanged -> 0; entry_count >= 8 -> EINVAL; entries need a known level and a valid AF_INET/AF_INET6 address
+    (not modelled: stops); entry_count 0 commits the zeroed policy."""
+    P = self.P
+    cur = SYSCTL['net.necp.drop_dest_level']
+    if newlen != len(cur): return self.ret(0, EINVAL)
+    if old and oldlenp:
+        n = P.r64(oldlenp)
+        if n < len(cur): return self.ret(0, 12)        # ENOMEM
+        P.wr(old, cur); P.w64(oldlenp, len(cur))
+    nv = P.rd(new, newlen)
+    cnt = struct.unpack_from('<I', nv)[0]
+    self.note(f'  sysctl write net.necp.drop_dest_level: entry_count {cnt}{"" if nv != cur else " (unchanged)"}')
+    if nv == cur: return self.ret(0)
+    if cnt >= 8: return self.ret(0, EINVAL)
+    if cnt: raise E.Stop(f'net.necp.drop_dest_level write with {cnt} entries: validation/order not modelled')
+    SYSCTL['net.necp.drop_dest_level'] = bytes(len(cur))
+    return self.ret(0)
+
+
 def _sysctl_answer(self, key, old, oldlenp, new, newlen):
     P = self.P
+    if key == 'net.necp.drop_dest_level' and new and newlen:
+        return _necp_drop_dest_write(self, old, oldlenp, new, newlen)
     if new and newlen:
         raise E.Stop(f'sysctl write {key}: not modelled')
     if key not in SYSCTL:
@@ -870,6 +913,9 @@ SYSCTL['hw.osenvironment'] = EINVAL
 # hw.target: sysctl_hw_generic HW_TARGET -> PEGetTargetName = ADT compatible[0] (mkadt --ios27: "N104AP"; phone log
 # "hardware target : n104ap"), strlen + 1
 SYSCTL['hw.target'] = b'N104AP\0'
+# bsd/net/necp.c sysctl_handle_necp_drop_dest_level: sysctl_io_opaque of the static (zeroed) necp_drop_dest_policy:
+# u32 entry_count + 8 x necp_drop_dest_entry {u32 level, u32 order, packed necp_policy_condition_addr (29 B)} = 40 B
+SYSCTL['net.necp.drop_dest_level'] = bytes(4 + 8 * 40)
 # hw.optional.arm.caps: sysctl_hw_caps, CAP_BIT_NB 92 -> 12 bytes; gARM_* set on this CPU (commpage.c with ISAR0
 # 0x11120, PFR0 0x1002222, __ARM_V8_CRYPTO_EXTENSIONS__): SHA256 7, SHA1 9, AES 10, PMULL 11, AdvSIMD 49, CRC32 51.
 # FP_SyncExceptions: A53/A73 FPCR trap-enable bits read as zero -> not set.
@@ -1163,8 +1209,20 @@ def _mig_mach_vm_map(self, port, body):
     addr, size, mask, flags = struct.unpack_from('<QQQi', body, 24)
     off, copy, cur, mx, inh = struct.unpack_from('<Qiiii', body, 52)
     self.note(f'  mach_vm_map addr {addr:#x} size {size:#x} mask {mask:#x} flags {flags:#x} obj {obj:#x} off {off:#x} copy {copy} cur {cur} max {mx} inh {inh}')
+    shared = None
     if obj != 0:
-        raise E.Stop(f'mach_vm_map with memory object {obj:#x}: not modelled')
+        ent = self.space.lookup(obj)
+        o = ent.get('obj') if ent else None
+        if not (isinstance(o, tuple) and o[0] == 'mementry'):
+            raise E.Stop(f'mach_vm_map with memory object {obj:#x} ({o}): not modelled')
+        # vm_map_enter_mem_object: VM_PROT_IS_MASK (0x40) intersects with the entry's protection; then the entry
+        # must allow max and cur (else KERN_INVALID_RIGHT 17)
+        if mx & 0x40: mx &= o[3]
+        if cur & 0x40: cur &= o[3]
+        mx &= ~0x40; cur &= ~0x40
+        if (o[3] & mx) != mx or (o[3] & cur) != cur: return mig_reply(17)
+        if off + size > o[2]: return mig_reply(1)
+        shared = o
     size = (size + 0x3fff) & ~0x3fff
     if flags & 1:
         a = P.find_free(size + mask) if mask > 0x3fff else P.find_free(size)
@@ -1175,9 +1233,41 @@ def _mig_mach_vm_map(self, port, body):
             return mig_reply(3)                                    # KERN_NO_SPACE
     P.map_anon(a, size, self.prot(cur) or 1, f'mach_vm_map tag {(flags >> 24) & 0xff}')
     if not cur: P.mu.mem_protect(a, size, 0)
+    if shared:                                         # the parent's pages; launchd's copy is replayed at exit
+        P.mu.mem_protect(a, size, 3)
+        init = open(SHARED_INIT, 'rb').read() if os.path.exists(SHARED_INIT) else b''
+        P.wr(a, (init[off:off + size]).ljust(size, bytes(1)))
+        P.mu.mem_protect(a, size, self.prot(cur) or 1)
+        self.__dict__.setdefault('shared_maps', []).append((a, size, shared[1] + off))
+        self.note(f'  mach_vm_map of named entry {obj:#x}: parent {shared[1] + off:#x}+{size:#x} at {a:#x} (shared)')
     return NDR + struct.pack('<iQ', 0, a)
 
 MIG[4811] = _mig_mach_vm_map
+
+
+def _mig_make_memory_entry(self, port, body):
+    """mach_vm.defs _mach_make_memory_entry (4817) -> vm_memory_entry.c mach_make_memory_entry_64. Request: desc
+    count, parent port descriptor, NDR, size Q, offset Q, permission i. Modelled: no parent, MAP_MEM_VM_SHARE
+    (0x400000) of the caller's own range, protections READ|WRITE as a mask (VM_PROT_IS_MASK 0x40): the range must
+    be mapped (else KERN_INVALID_ADDRESS); size = page-rounded span. Reply: the named-entry send right, NDR, size."""
+    P = self.P
+    parent = struct.unpack_from('<I', body, 4)[0]
+    size, off, perm = struct.unpack_from('<QQi', body, 24)
+    if parent or (perm & ~0x40007f) != 0 or not perm & 0x400000:
+        raise E.Stop(f'mach_make_memory_entry parent {parent:#x} perm {perm:#x}: not modelled')
+    s, e = off & ~0x3fff, (off + size + 0x3fff) & ~0x3fff
+    covered, a = True, s
+    for m in sorted(P.overlaps(s, e)):
+        if m[0] > a: covered = False; break
+        a = max(a, m[1])
+    if not covered or a < e:
+        self.note(f'  mach_make_memory_entry VM_SHARE {off:#x}+{size:#x}: range not mapped -> KERN_INVALID_ADDRESS')
+        return mig_reply(1)
+    name = new_port(self, obj=('mementry', s, e - s, perm & 0x7))
+    self.note(f'  mach_make_memory_entry VM_SHARE {off:#x}+{size:#x} perm {perm:#x} -> named entry {name:#x}, size {e - s:#x}')
+    return (struct.pack('<I', 1) + struct.pack('<IIHBB', name, 0, 0, 0x11, 0) + NDR + struct.pack('<Q', e - s),)
+
+MIG[4817] = _mig_make_memory_entry
 
 
 def _timebase_info(self):
@@ -1420,9 +1510,12 @@ def _task_get_special_port(self, port, body):
 def _ports_lookup3(self, port, body):
     """ipc_tt.c _kernelrpc_mach_ports_lookup3: send rights to itk_registered[0..2]; launchd never called
     mach_ports_register, so all three are MACH_PORT_NULL (disposition still PORT_SEND 0x11)."""
-    reg = getattr(self, 'registered', None) or [0, 0, 0]
-    if any(reg): raise E.Stop(f'mach_ports_lookup3 with registered ports {reg}: copy_send of each not modelled')
-    return (struct.pack('<I', 3) + struct.pack('<IIHBB', 0, 0, 0, 0x11, 0) * 3,)
+    reg = (list(getattr(self, 'registered', None) or []) + [0, 0, 0])[:3]
+    out = b''
+    for nm in reg:                                     # copy_send: a further send right under the same name
+        out += struct.pack('<IIHBB', nm, 0, 0, 0x11, 0)
+    if any(reg): self.note(f'  mach_ports_lookup3 -> {[hex(n) for n in reg]}')
+    return (struct.pack('<I', 3) + out,)
 
 MIG[3404] = _ports_lookup3
 
@@ -1653,6 +1746,25 @@ def _connect(self, fd, addr, alen, *a):
         if not os.path.lexists(hp): return self.ret(0, ENOENT)
     raise E.Stop(f'connect family {fam} {raw.hex()}: not modelled')
 
+def _bind(self, fd, addr, alen, *a):
+    """uipc_usrreq.c unp_bind (AF_UNIX): EINVAL if already bound; the path's parent must exist (ENOENT) and the
+    name must not (EADDRINUSE); creates a VSOCK node with mode ACCESSPERMS & ~umask, kept in the overlay."""
+    o = self.fileobj(fd)
+    if o is None or 'sock' not in o: return self.ret(0, 38)
+    raw = self.P.rd(addr, alen)
+    if raw[1] != 1: raise E.Stop(f'bind family {raw[1]}: not modelled')
+    if o.get('bound'): return self.ret(0, EINVAL)
+    path = raw[2:].split(b'\0')[0].decode()
+    n = ovl_norm(self, path)
+    if path_exists(self, n): return self.ret(0, 48)
+    if not path_exists(self, os.path.dirname(n)): return self.ret(0, ENOENT)
+    ino = 0x7f000000 + len(self.__dict__.setdefault('ovl', {}))
+    self.ovl[n] = dict(type='sock', mode=0o140000 | (0o777 & ~UMASK[0]), uid=0, gid=parent_gid(self, n), ino=ino)
+    o['bound'] = n
+    self.note(f'  [fs] bind(fd {fd}) creates socket {n}')
+    return self.ret(0)
+
+Syscalls.sys_bind = _bind
 Syscalls.sys_socket = _socket
 Syscalls.sys_connect = _connect
 Syscalls.sys_connect_nocancel = _connect
@@ -1966,6 +2078,47 @@ def _host_get_io_main(self, port, body):
 MIG[205] = _host_get_io_main
 
 
+def _host_get_special_port(self, port, body):
+    """host_priv.defs host_get_special_port (412) -> host.c host_get_special_port_from_user: id 0 (SECURITY) or
+    outside 0..HOST_MAX_SPECIAL_PORT (35) -> KERN_INVALID_ARGUMENT; launchd is no driver; HOST_PORT / HOST_PRIV_PORT
+    -> the host port, HOST_IO_MAIN_PORT -> main_device_port, others -> realhost.special[id] (set by
+    host_set_special_port, else MACH_PORT_NULL). Body: NDR, node i, id i."""
+    node, which = struct.unpack_from('<ii', body, 8)
+    if which <= 0 or which > 35: return mig_reply(4)
+    if which in (1, 2): nm = 0x307
+    elif which == 3:
+        if not hasattr(self, 'io_main'): self.io_main = new_port(self, obj='iomain')
+        nm = self.io_main
+    else: nm = getattr(self, 'host_special', {}).get(which, 0)
+    self.note(f'  host_get_special_port({which}) -> {nm:#x}')
+    return mig_port_reply(nm)
+
+MIG[412] = _host_get_special_port
+
+
+def _io_dt_entry_exists_with_name(self, port, body):
+    """device.defs io_device_tree_entry_exists_with_name (2887) -> IOUserClient.cpp: main port only
+    (kIOReturnNotPrivileged); "entry:prop" splits off a property name; IODTFindMatchingEntries(root, recursive,
+    entry) compares each device-tree entry's name; exists = found && (no prop || propertyExists). Body: NDR,
+    io_name_t as MIG c_string (offset u32, count u32, bytes). Reply: NDR, kr, boolean."""
+    import emu27_iokit as IOK
+    IOK.E = E
+    if port != getattr(self, 'io_main', None): return mig_reply(IOK.kIOReturnNotPrivileged)
+    cnt = struct.unpack_from('<I', body, 12)[0]
+    name = body[16:16 + cnt].split(b'\0')[0].decode(errors='replace')
+    ent, _, prop = name.partition(':')
+    found = []
+    def walk(n):
+        if n.name == ent: found.append(n)
+        for c in n.children: walk(c)
+    walk(IOK.adt_root())
+    exists = bool(found) and (not prop or found[0].prop(prop) is not None)
+    self.note(f'  io_device_tree_entry_exists_with_name("{name}") -> {exists}')
+    return NDR + struct.pack('<ii', 0, int(exists))
+
+MIG[2887] = _io_dt_entry_exists_with_name
+
+
 def _io_get_matching_service_bin(self, port, body):
     """IOUserClient.cpp internal_io_service_get_matching_service: main port only (kIOReturnNotPrivileged);
     OSUnserializeXML (binary) must give a dictionary (kIOReturnBadArgument); copyMatchingService; none ->
@@ -2270,7 +2423,8 @@ def _host_set_exception_ports(self, port, body):
     base = beh & ~0xe0000000 & 0xffffffff
     if nm:
         if base not in (1, 2, 3, 4, 5): return mig_reply(4)
-        raise E.Stop(f'host_set_exception_ports with port {nm:#x}: ipc_is_valid_exception_port not modelled')
+        # set_exception_ports_validation(NULL task, ...): ipc_is_valid_exception_port(TASK_NULL) -> true
+        # (exception_policy.c: "Host level exception port has separate security policy")
     if flavor not in (0, 1, 2, 6, 7, 8, 9, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28):
         raise E.Stop(f'host_set_exception_ports flavor {flavor}: check VALID_THREAD_STATE_FLAVOR')
     if (base == 4 or beh & 0x20000000) and not beh & 0x80000000: return mig_reply(4)
@@ -2449,7 +2603,24 @@ CHILD_EXIT = {
         'setup failed, ignored; exit(0)'),
     ('/usr/libexec/MSUEarlyBootTask', ('/usr/libexec/MSUEarlyBootTask',)): (0, 'emu27 --exe --root-rw: reads '
         '/chosen boot-manifest-hash, "running in normal env", sets up its log folder, exit(0)'),
+    ('/usr/libexec/sysstatuscheck', ('/usr/libexec/sysstatuscheck',)): (1, 'emu27 --exe --pid 21 --root-rw: sysctl '
+        'vm.ecc.enabled ENOENT (not in the DRG kernel), stat ENOENT, exit(1); boot #9: launchd did not take the '
+        'RebootOnSuccess reboot'),
+    ('/usr/libexec/launchd_cache_loader', ('/usr/libexec/launchd_cache_loader',)): (0, 'emu27 --exe --pid 23: '
+        'registered port 0 = launchd\'s named entry; "Using unsecure cache", "Trying to send bytes to launchd: .. '
+        '16384", maps the entry, "Cache sent to launchd successfully", exit(0) (same lines as boot #9); its writes '
+        'replay into launchd from /root/emu-shared-0x112000000.bin'),
 }
+
+
+# Boot #9 (logs/klog-boot9.txt): each of these was exec'd and launchd went on to the next boot task (none of the
+# RequireSuccess / panic-on-exit flags fired), up to "Early boot complete". Outcome modelled as exit 0, no effects.
+# launchd_cache_loader is deliberately absent: it sends launchd the plist cache over Mach (an effect to model).
+_B9 = 'boot #9 phone log: exec\'d, launchd continued to the next boot task'
+PHONE_OK = {n: _B9 for n in ('MobileAssetEarlyBootTask', 'cc_fips_test', 'keybagd', 'usermanagerd', 'dirs_cleaner',
+                             'xpcroleaccountd', 'init_featureflags', 'auearlyboot', 'aidearlyboot', 'tzinit',
+                             'FinishRestoreFromBackup', 'finish_demo_restore', 'prng_seedctl',
+                             'init_exclavekit', 'seputil')}
 
 
 def _posix_spawn(self, pidp, path, adesc, argv, envp, *a):
@@ -2500,7 +2671,28 @@ def _posix_spawn(self, pidp, path, adesc, argv, envp, *a):
                 actions.append(('inherit', fd))
             else:
                 raise E.Stop(f'posix_spawn file action type {typ}: not modelled')
-    if psz: raise E.Stop('posix_spawn port actions: not modelled')
+    registered = []
+    if psz:
+        pa = P.rd(pptr, psz)
+        pc = struct.unpack_from('<i', pa, 4)[0]
+        acts = [struct.unpack_from('<6i', pa, 8 + 24 * i) for i in range(pc)]
+        # kern_exec.c spawn port actions: PSPA_REGISTERED_PORTS at most TASK_PORT_REGISTER_MAX (3), each name
+        # copied in as a send right (invalid -> EINVAL); the child's itk_registered gets them in order
+        if all(a_[0] == 4 for a_ in acts):
+            if len(acts) > 3: return self.ret(0, EINVAL)
+            for a_ in acts:
+                ent = self.space.lookup(a_[2] & 0xffffffff)
+                if ent is None or ent['kind'] != 'send': return self.ret(0, EINVAL)
+                registered.append(ent.get('obj'))
+            acts = []
+    if acts if psz else False:
+        raise E.Stop(f'posix_spawn("{p}", {args}) port actions not modelled: '
+                     + ', '.join(f'(type {t}, mask {m:#x}, port {n:#x}, behavior {b:#x}, flavor {f}, which {w})' for t, m, n, b, f, w in acts))
+    self.spawn_registered = registered
+    for o in registered:                               # the child maps launchd's pages: give it their contents
+        if isinstance(o, tuple) and o[0] == 'mementry':
+            open(SHARED_INIT, 'wb').write(P.rd(o[1], o[2]))
+            open(f'/root/emu-shared-init-{o[1]:#x}.bin', 'wb').write(P.rd(o[1], o[2]))
     if msz: raise E.Stop('posix_spawn MAC policy extensions: not modelled')
     if csz and cptr: raise E.Stop('posix_spawn coalition info: not modelled')
     if persz and perptr: raise E.Stop('posix_spawn persona info: not modelled')
@@ -2519,6 +2711,8 @@ def _posix_spawn(self, pidp, path, adesc, argv, envp, *a):
             try: os.stat(P.host(act[2]))
             except OSError: raise E.Stop(f'posix_spawn file action open("{act[2]}") would fail: child dies')
     key = (p, tuple(args))
+    if key not in CHILD_EXIT and os.path.basename(p) in PHONE_OK:
+        CHILD_EXIT[key] = (0, PHONE_OK[os.path.basename(p)])
     if key not in CHILD_EXIT:
         _np = getattr(self, 'lastpid', 1) + 1
         save_state(self, _np)
@@ -2536,7 +2730,8 @@ def _posix_spawn(self, pidp, path, adesc, argv, envp, *a):
     self.nextpidversion = nv + 2 + 2 * extra[0] + extra[1]
     self.lastpid = pid + extra[0]
     self.__dict__.setdefault('children', {})[pid] = dict(start=max(1, uptime_ns() * 12 // 625), path=p, argv=args, suspended=bool(flags & 0x80),
-                                                         crash=crash, status=status, why=why, state='running')
+                                                         crash=crash, status=status, why=why, state='running',
+                                                         registered=registered)
     if pidp: P.w32(pidp, pid)
     self.children[pid]['pidversion'] = pidversion
     save_state(self, pid)
@@ -2558,6 +2753,24 @@ def child_exits(self, pid):
     c['end'] = max(c.get('start', 1) + 1, uptime_ns() * 12 // 625)
     eff = CHILD_EFFECTS.get(c['path'])
     if eff: eff(self, c)
+    for o in c.get('registered', []):                  # writes the child made through a shared named entry
+        if isinstance(o, tuple) and o[0] == 'mementry':
+            f = f'/root/emu-shared-{o[1]:#x}.bin'
+            if not os.path.exists(f): raise E.Stop(f'pid {pid} shared {o[1]:#x}: run the child offline first ({f})')
+            d = open(f, 'rb').read()
+            base = open(f'/root/emu-shared-init-{o[1]:#x}.bin', 'rb').read()   # launchd's bytes at the spawn
+            runs, i = [], 0                            # shared pages: only the child's own writes land; launchd's
+            while i < len(d):                          # writes made meanwhile stay (VM_SHARE, same physical pages)
+                if d[i] != base[i]:
+                    j = i
+                    while j < len(d) and d[j] != base[j]: j += 1
+                    runs.append((i, j)); i = j
+                else:
+                    i += 1
+            for i, j in runs: self.P.wr(o[1] + i, d[i:j])
+            self.note(f'  [proc] pid {pid}: {sum(j - i for i, j in runs):#x} bytes in {len(runs)} runs it wrote '
+                      f'through the named entry applied to launchd at {o[1]:#x}' + (f' (first {o[1] + runs[0][0]:#x}, last end '
+                      f'{o[1] + runs[-1][1]:#x})' if runs else ''))
     self.note(f'  [proc] pid {pid} {c["path"]} exits {c["status"]} ({c["why"]})')
     kqs = ([self.kqwq] if getattr(self, 'kqwq', None) else []) + list(getattr(self, 'workloops', {}).values())
     for kq in kqs:
@@ -2565,7 +2778,7 @@ def child_exits(self, pid):
             if (kn['filter'] == -5 and kn['ident'] == pid and kn['sfflags'] & 0x80000000) or \
                     (kn['filter'] == -6 and kn['ident'] == 20):
                 kn['pending'] = kn.get('pending', 0) | (0x80000000 if kn['filter'] == -5 else 0)
-                kn['sigcount'] = kn.get('sigcount', 0) + (1 if kn['filter'] == -6 else 0)
+                if kn['filter'] == -6: kn['hook32'] = kn.get('hook32', 0) + 1     # filt_signal: kn_hook32++
                 if not kn['disabled'] and k not in kq.active: kq.active.append(k)
     self.__dict__.setdefault('pending_signals', []).append(20)
 
@@ -2828,6 +3041,7 @@ def _eff_mount_p1(self, c):
     if c['argv'][1:] == ['-P', '1']:
         _eff_mount_hfs_update(self, dict(argv=['mount_hfs', '-o', 'rw', '-o', 'update', '/dev/emmcroot0', '/']))
 
+SHARED_INIT = '/root/emu-shared-init.bin'   # parent's bytes at map time (written by launchd's run)
 CHILD_EFFECTS = {'/sbin/mount_hfs': _eff_mount_hfs_update, '/sbin/mount': _eff_mount_p1}
 
 
@@ -2861,8 +3075,40 @@ def _getattrlistbulk_probe(self, fd, alist, buf, size, opts, *a):
             return self.ret(0, EINVAL)
         raise E.Stop('getattrlistbulk FSOPT_LIST_SNAPSHOT on / (HFS snapshot dir): not modelled')
     bc, res, common, vol, d, f, fork = struct.unpack('<HHIIIII', self.P.rd(alist, 24))
-    raise E.Stop(f'getattrlistbulk({o["path"] if o else fd}, common {common:#x} vol {vol:#x} dir {d:#x} file {f:#x} '
-                 f'fork {fork:#x}, size {size:#x}, opts {opts:#x}): not modelled')
+    # vfs_attrlist.c readdirattr (getattrlistbulk emulation) + getattrlist_internal packing, for the subset:
+    # common RETURNED_ATTRS|NAME|DEVID|OBJTYPE|FILEID, file LINKCOUNT, opts FSOPT_PACK_INVAL_ATTRS; regular files
+    if common & ~0x8200000b or vol or d or f & ~0x1 or fork or opts & ~0x8 or not (common & 0x80000001) == 0x80000001:
+        raise E.Stop(f'getattrlistbulk({o["path"] if o else fd}, common {common:#x} vol {vol:#x} dir {d:#x} file {f:#x} '
+                     f'fork {fork:#x}, size {size:#x}, opts {opts:#x}): not modelled')
+    if o.get('host') is None or not o['dir']:
+        raise E.Stop(f'getattrlistbulk on {o["path"]} (overlay or not a directory): not modelled')
+    if 'bulk' not in o:                                # HFS catalog order (names here are plain ASCII)
+        o['bulk'] = sorted(n for n in os.listdir(o['host']) if n not in ('.', '..'))
+    out, count = b'', 0
+    while o['bulk']:
+        name = o['bulk'][0]
+        st_ = os.lstat(os.path.join(o['host'], name))
+        if not st.S_ISREG(st_.st_mode):
+            raise E.Stop(f'getattrlistbulk entry {name}: non-regular file not modelled')
+        ret = [common | 0x80000000, 0, 0, f, 0]
+        fixed = struct.pack('<5I', *ret)
+        ref_pos = 4 + len(fixed)                       # attrreference_t of ATTR_CMN_NAME
+        fixed += b'\0' * 8
+        if common & 0x2: fixed += struct.pack('<I', ROOT_DEV)
+        if common & 0x8: fixed += struct.pack('<I', 1)            # VREG
+        if common & 0x02000000: fixed += struct.pack('<Q', st_.st_ino)
+        if f & 0x1: fixed += struct.pack('<I', st_.st_nlink)
+        nb = name.encode() + b'\0'
+        var = nb + b'\0' * ((-len(nb)) % 4)
+        ent = bytearray(struct.pack('<I', 0) + fixed + var)
+        struct.pack_into('<iI', ent, ref_pos, 4 + len(fixed) - ref_pos, len(nb))
+        ent += b'\0' * ((-len(ent)) % 8)               # pad_bytes to 8; the length field holds the padded size
+        struct.pack_into('<I', ent, 0, len(ent))
+        if len(out) + len(ent) > size: break
+        out += ent; count += 1; o['bulk'].pop(0)
+    if out: self.P.wr(buf, out)
+    self.note(f'  getattrlistbulk({o["path"]}) -> {count} entries')
+    return self.ret(count)
 
 Syscalls.sys_getattrlistbulk = _getattrlistbulk_probe
 
@@ -2982,6 +3228,57 @@ def _mkdirat(self, dirfd, path, mode, *a):
     return self.ret(0)
 
 Syscalls.sys_mkdirat = _mkdirat
+
+
+def _unlink(self, path, *a):
+    """vfs_syscalls.c unlink1: ENOENT if missing, EPERM for a directory (VDIR -> EPERM); a file the guest made
+    (overlay) is removed. Removing a file of the root image is not modelled (the emulator never changes it)."""
+    p = self.P.cstr(path)
+    n = ovl_norm(self, p)
+    if not path_exists(self, n): return self.ret(0, ENOENT)
+    if path_isdir(self, n): return self.ret(0, 1)
+    if n in self.__dict__.get('ovl', {}):
+        del self.ovl[n]
+        self.note(f'  [fs] unlink {n}')
+        return self.ret(0)
+    raise E.Stop(f'unlink("{n}") of a root-image file: not modelled')
+
+Syscalls.sys_unlink = _unlink
+
+
+def _coalition(self, op, cidp, flags, *a):
+    """sys_coalition.c coalition(): launchd sits in the privileged init coalitions; COALITION_OP_CREATE (1):
+    flags within COALITION_CREATE_FLAGS_MASK 0xFF3, type (flags & 0xF0) >> 4 <= COALITION_TYPE_MAX 1 (EINVAL);
+    cid = coalition_next_id++ (coalition_init made init + corpse coalitions for resource (1, 2) and jetsam (3, 4),
+    so launchd's first is 5); copyout u64 cid."""
+    op &= 0xffffffff; flags &= 0xffffffff
+    if op != 1: raise E.Stop(f'coalition op {op} flags {flags:#x}: not modelled')
+    if flags & ~0xff3 or (flags & 0xf0) >> 4 > 1: return self.ret(0, EINVAL)
+    cid = getattr(self, 'next_coalition', 5)
+    self.next_coalition = cid + 1
+    self.P.w64(cidp, cid)
+    self.__dict__.setdefault('coalitions', {})[cid] = dict(type=(flags & 0xf0) >> 4, role=(flags >> 8) & 0xf, flags=flags)
+    self.note(f'  coalition create type {(flags & 0xf0) >> 4} role {(flags >> 8) & 0xf} flags {flags:#x} -> cid {cid}')
+    return self.ret(0)
+
+Syscalls.sys_coalition = _coalition
+
+
+def _record_system_event(self, typ, subsystem, event, payload, *a):
+    """bsd/kern/sys_record_event.c: EPERM without com.apple.private.record_system_event; event/payload by
+    copyinstr into 64/96-byte buffers (ENAMETOOLONG if longer); record_system_event_no_varargs prints the
+    "[System Event]" console line the phone log shows."""
+    if not ent_bool(self, 'com.apple.private.record_system_event'): return self.ret(0, EPERM)
+    out = []
+    for addr, mx in ((event, 64), (payload, 96)):
+        s = self.P.cstr(addr)
+        if len(s.encode()) + 1 > mx: return self.ret(0, 63)
+        out.append(s)
+    self.note(f'[System Event] type {typ & 0xff} subsystem {subsystem & 0xff} [Event: {out[0]}] {out[1]}')
+    return self.ret(0)
+
+Syscalls.sys_sys_record_system_event = _record_system_event
+Syscalls.sys_record_system_event = _record_system_event
 Syscalls.sys_mkdir = lambda self, path, mode, *a: _mkdirat(self, 0xfffffffe, path, mode)
 
 
@@ -3117,7 +3414,7 @@ def ovl_open_write(self, p, flags, mode):
         return 0, EISDIR
     if flags & 0x400: ov['data'] = bytearray()
     fd = self.newfd({'path': n, 'host': None, 'dir': False, 'pos': 0, 'ovlf': ov, 'acc': flags & 3,
-                     'append': bool(flags & 0x8)})
+                     'append': bool(flags & 0x8), 'oflags': flags})
     return fd, 0
 
 
@@ -3145,7 +3442,8 @@ def save_state(self, pid):
     dyld flags): /root/emu-state-<pid>.pkl, loaded by a child run with --pid <pid>."""
     import pickle
     st_ = dict(sysctl={k: v for k, v in SYSCTL.items()}, hostname=HOSTNAME[0], root=dict(ROOT_MNT),
-               mempath=MEMPATH[0], dyld_flags=self.P.rd(E.COMMPAGE + 0x160, 8))
+               mempath=MEMPATH[0], dyld_flags=self.P.rd(E.COMMPAGE + 0x160, 8),
+               registered=getattr(self, 'spawn_registered', []))
     pickle.dump(st_, open(f'/root/emu-state-{pid}.pkl', 'wb'))
 
 
@@ -3157,6 +3455,8 @@ def load_state(self, pid):
         return False
     SYSCTL.update(st_['sysctl']); HOSTNAME[0] = st_['hostname']; ROOT_MNT.update(st_['root'])
     MEMPATH[0] = st_['mempath']
+    self.registered = [self.space.add('send', obj=o) for o in st_.get('registered', [])]
+    if self.registered: self.note(f'  [exec] registered ports from launchd: {list(zip(map(hex, self.registered), st_["registered"]))}')
     self.P.mu.mem_protect(E.COMMPAGE, 0x4000, 3); self.P.wr(E.COMMPAGE + 0x160, st_['dyld_flags'])
     self.P.mu.mem_protect(E.COMMPAGE, 0x4000, 1)
     self.note(f'  [exec] child state from launchd at spawn of pid {pid}: root flags {ROOT_MNT["flags"]:#x}')

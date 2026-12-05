@@ -110,6 +110,22 @@ def workloop_attach(S, kq, kn, kev):
     if kq.kind != 'workloop':
         kn['err'] = ENOTSUP; return False
     cmd = kn['sfflags'] & 0x8000000f
+    if cmd in (0x4, 0x8):                              # NOTE_WL_SYNC_WAIT / NOTE_WL_SYNC_WAKE
+        if kev['ident'] == kq.ident or not (kev['flags'] & EV_DISABLE) or kn['sfflags'] & 0x20:
+            kn['err'] = EINVAL; return False
+        udata = None
+        if kev['ext'][1]:
+            udata = S.P.r64(kev['ext'][1])
+            exp = kev['ext'][3]; kev['ext'][3] = udata
+            if (udata & kev['ext'][2]) != (exp & kev['ext'][2]):
+                kn['err'] = 0 if kn['sfflags'] & 0x100 else 70; return False
+        e = wl_owner(S, kq, kev, udata)
+        if e:
+            kn['err'] = e; return False
+        if cmd == 0x4:                                 # kevent_register_wait_prepare: this thread waits
+            kn['thread'] = S.P.cur
+            kn['block'] = True
+        return False
     if cmd != 0x1:
         raise E.Stop(f'kevent: EVFILT_WORKLOOP command {cmd:#x} not modelled: {desc(kev)}')
     if kev['ident'] != kq.ident:
@@ -129,13 +145,17 @@ def workloop_attach(S, kq, kn, kev):
         kev['ext'][3] = udata
         if (udata & kev['ext'][2]) != (kn['ext'][3] & kev['ext'][2]):
             err = 70                                   # ESTALE
-        elif kev['fflags'] & 0x80:
-            raise E.Stop('kevent: NOTE_WL_DISCOVER_OWNER not modelled')
     if err:
         kn['err'] = 0 if kn['sfflags'] & 0x100 else err   # IGNORE_ESTALE: attach fails silently
         return False
+    err = wl_owner(S, kq, kev, S.P.r64(addr) if addr else None)
+    if err:
+        kn['err'] = err; return False
     kq.tr_qos = q                                      # KQWL_UTQ_SET_QOS_INDEX: thread request at this QoS
     kn['flags'] |= EV_CLEAR
+    if getattr(kq, 'owner', None) is not None:         # fired, but no thread request while owned
+        kn['held'] = True
+        return False
     return True                                        # attaching the thread request fires it
 
 
@@ -150,7 +170,112 @@ def user_touch(S, kq, kn, kev):
     return bool(kn['hook32'])
 
 
-TOUCH = {-10: user_touch}
+def workloop_touch(S, kq, kn, kev):
+    """filt_wltouch -> filt_wlupdate(FILT_WLTOUCH), NOTE_WL_THREAD_REQUEST only (xnu-12377 kern_event.c):
+    ext[1] = address, ext[2] = mask, ext[3] = expected value; copyin + compare -> ESTALE (hidden, not activated,
+    with NOTE_WL_IGNORE_ESTALE 0x100); a new QoS index updates the thread request; sfflags keep the last update
+    bits (NOTE_WL_UPDATES_MASK); a successful touch fires the thread request (FILTER_ACTIVE)."""
+    cmd = kev['fflags'] & 0x8000000f
+    if cmd in (0x4, 0x8):                              # filt_wlvalidate_kev_flags sync_checks + filt_wlupdate
+        if not (kn['sfflags'] & 0xc) or (kev['flags'] & (EV_ENABLE | EV_DELETE)) == EV_ENABLE or \
+                (cmd == 0x4 and kev['fflags'] & 0x20) or kev['fflags'] & 0x10:
+            kev['flags'] |= EV_ERROR; kev['data'] = EINVAL; return False
+        udata = None
+        if kev['ext'][1]:
+            udata = S.P.r64(kev['ext'][1])
+            exp = kev['ext'][3]; kev['ext'][3] = udata
+            if (udata & kev['ext'][2]) != (exp & kev['ext'][2]):
+                if kev['fflags'] & 0x100: return False
+                kev['flags'] |= EV_ERROR; kev['data'] = 70; return False
+        e = wl_owner(S, kq, kev, udata)
+        if e:
+            kev['flags'] |= EV_ERROR; kev['data'] = e; return False
+        kn['sfflags'] = (kn['sfflags'] & ~0x1f0) | kev['fflags']
+        if kev['fflags'] & 0x8:
+            wake_sync(S, kn, 'touch NOTE_WL_SYNC_WAKE')
+        elif cmd == 0x4 and not (kn['sfflags'] & 0x8):
+            if kn.get('thread') not in (None, S.P.cur):
+                kev['flags'] |= EV_ERROR; kev['data'] = 18; return False   # EXDEV
+            kn['thread'] = S.P.cur; kn['block'] = True
+        return False
+    if cmd != 0x1:
+        raise E.Stop(f'kevent: EVFILT_WORKLOOP touch command {cmd:#x} not modelled: {desc(kev)}')
+    q = _qos(kev['qos'])
+    if q == 0:
+        kev['flags'] |= EV_ERROR; kev['data'] = ERANGE; return False
+    addr = kev['ext'][1]
+    udata = None
+    if addr:
+        try:
+            udata = S.P.r64(addr)
+        except Exception:
+            kev['flags'] |= EV_ERROR; kev['data'] = 14; return False
+        exp = kev['ext'][3]
+        kev['ext'][3] = udata
+        if (udata & kev['ext'][2]) != (exp & kev['ext'][2]):
+            if kev['fflags'] & 0x100: return False
+            kev['flags'] |= EV_ERROR; kev['data'] = 70; return False
+    if q != getattr(kq, 'tr_qos', 0):
+        kq.tr_qos = q
+    e = wl_owner(S, kq, kev, udata)
+    if e:
+        kev['flags'] |= EV_ERROR; kev['data'] = e; return False
+    kn['sfflags'] = (kn['sfflags'] & ~0x1f0) | kev['fflags']
+    wl_fire(S, kq, key_of(kq, kn))
+    S.note(f'  kevent touch {kq.kind}: {desc(kev)} -> thread request fires')
+    return False
+
+
+def wl_owner(S, kq, kev, udata):
+    """filt_wlupdate phase 1/2 ownership: NOTE_WL_DISCOVER_OWNER translates (udata & ~3) as a thread port name of
+    this task (EOWNERDEAD if it is not one); NOTE_WL_END_OWNERSHIP by the owner itself ends it. Returns errno.
+    kqworkloop_update_threads_qos: no new thread request while there is an owner; when ownership ends a held
+    request is initiated (KQWL_UTQ_REDRIVE_EVENTS)."""
+    cur = getattr(kq, 'owner', None); new = cur
+    if kev['fflags'] & 0x80 and udata is not None:
+        name = udata & 0xffffffff & ~0x3               # low 2 bits borrowed for flags
+        if name:
+            name |= 0x3                                # ipc_entry_name_mask: | MACH_PORT_MAKE(0, IE_BITS_ROLL_MASK)
+            t = next((t for t in S.P.threads if t.get('port') == name and t['state'] != 'dead'), None)
+            if t is None: return 105                   # EOWNERDEAD
+            new = t
+    if kev['fflags'] & 0x20 and new is S.P.cur:
+        new = None
+    if new is not cur:
+        kq.owner = new
+        S.note(f'  kevent workloop {kq.ident:#x} owner -> {"thread " + str(new["tid"]) if new else "none"}')
+        if new is None and getattr(kq, 'tr_held', None) is not None:
+            k = kq.tr_held; kq.tr_held = None
+            if k in kq.knotes and not kq.knotes[k]['disabled'] and k not in kq.active: kq.active.append(k)
+            S.note(f'  kevent workloop {kq.ident:#x}: held thread request initiated (ownership ended)')
+    return 0
+
+
+def wl_fire(S, kq, k):
+    """Thread request knote activation (knote_activate -> kqworkloop_wakeup): held while an owner exists."""
+    if getattr(kq, 'owner', None) is not None:
+        kq.tr_held = k
+        return
+    if not kq.knotes[k]['disabled'] and k not in kq.active: kq.active.append(k)
+
+
+def wake_sync(S, kn, why):
+    """filt_wlupdate needs_wake: waitq_wakeup64_thread(kn_thread); the waiter's kevent returns 0 events
+    (kevent_register_wait_return without EV_RECEIPT/EV_ERROR)."""
+    t = kn.pop('thread', None)
+    if t is None: return
+    t['state'] = 'ready'; t['wake_ret'] = (0, 0); t.pop('wait', None)
+    S.note(f'  [sched] thread {t["tid"]} woken from NOTE_WL_SYNC_WAIT ({why})')
+
+
+def block_sync(S, kn, kev):
+    """kevent_register_wait_block: the registering thread sleeps until a SYNC_WAKE touch or the knote's drop."""
+    kn.pop('block', None)
+    S.P.cur.update(state='blocked', wait=f'wl sync_wait {kev["ident"]:#x}')
+    raise E.Switch(f'kevent NOTE_WL_SYNC_WAIT {kev["ident"]:#x} sleeps')
+
+
+TOUCH = {-10: user_touch, -17: workloop_touch}
 
 ATTACH = {-10: user_attach, -14: memorystatus_attach, -8: machport_attach, -17: workloop_attach}
 
@@ -190,11 +315,16 @@ def register(S, kq, kev):
         kq.knotes[key] = kn
         S.note(f'  kevent attach {kq.kind}: {desc(kev)} -> {"active" if active else "ok"}')
         if active and not kn['disabled']: kq.active.append(key)
+        if kn.pop('held', False): kq.tr_held = key
+        if kn.get('block'): block_sync(S, kn, kev)
         return kev
     if kev['flags'] & EV_DELETE:
         if (kev['flags'] & EV_ENABLE) == 0 and (kn['flags'] & EV_DISPATCH2) == EV_DISPATCH2 and kn['disabled']:
             kev['flags'] |= EV_ERROR; kev['data'] = 36   # EINPROGRESS (defer delete)
             return kev
+        if f == -17 and (kn['sfflags'] & 0xc) == 0x4:  # FILT_WLDROP: un-woken SYNC_WAIT gets SYNC_WAKE
+            kn['sfflags'] |= 0x8
+            wake_sync(S, kn, 'knote dropped')
         del kq.knotes[key]
         if key in kq.active: kq.active.remove(key)
         S.note(f'  kevent delete {kq.kind}: {desc(kev)}')
@@ -216,6 +346,7 @@ def register(S, kq, kev):
     if active and not kn['disabled'] and key not in kq.active:
         kq.active.append(key)
     S.note(f'  kevent touch {kq.kind}: {desc(kev)} -> {"active" if active else "ok"}')
+    if kn.get('block'): block_sync(S, kn, kev)
     return kev
 
 
@@ -415,3 +546,31 @@ def next_timer(S):
     ds = [kn['deadline'] for kq in kqs for k, kn in kq.knotes.items()
           if kn['filter'] == -7 and not kn['disabled'] and k not in kq.active]
     return min(ds) if ds else None
+
+
+def signal_attach(S, kq, kn, kev):
+    """kern_sig.c filt_sigattach: attaches to the current process only, EV_CLEAR is forced, incoming data is
+    ignored; edge-triggered, so never active at attach."""
+    kn['flags'] |= EV_CLEAR
+    kn['sdata'] = 0
+    kn['hook32'] = 0
+    return False
+
+
+def signal_touch(S, kq, kn, kev):
+    """filt_signaltouch: nothing saved; active iff it already fired (kn_hook32 > 0)."""
+    return bool(kn.get('hook32'))
+
+
+def signal_process(S, kq, kn, ctx=None):
+    """filt_signalprocess: if fired, kevent with data = kn_hook32 (signals since last), then reset."""
+    if not kn.get('hook32'):
+        return None
+    kev = _fill(kn, kn['hook32'])
+    kn['hook32'] = 0
+    return kev
+
+
+ATTACH[-6] = signal_attach
+TOUCH[-6] = signal_touch
+PROCESS[-6] = signal_process

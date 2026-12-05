@@ -11,7 +11,7 @@ def table(path):
         t = raw.strip()
         if t.startswith('#if'):
             neg = '!' in t
-            v = any(k in t for k in ('KERNEL_SERVER', 'KOBJECT_SERVER', 'SANDBOX')) or t.split()[-1] == 'KERNEL'
+            v = any(k in t for k in ('KERNEL_SERVER', 'KOBJECT_SERVER', 'SANDBOX')) or t.split()[-1] == 'IOKIT' or t.split()[-1] == 'KERNEL'
             active.append(v != neg if 'SANDBOX' not in t else True); continue
         if t.startswith('#else'): active[-1] = not active[-1]; continue
         if t.startswith('#endif'): active.pop(); continue
