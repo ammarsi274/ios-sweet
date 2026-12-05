@@ -36,6 +36,7 @@
 #include <device/device_types.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 
@@ -64,6 +65,7 @@ private:
 	bool wr(uint8_t reg, uint8_t v);
 	bool wrCtrl(uint8_t reg, uint8_t v);
 	void publish(SInt32 value);
+	void publishCalibration(void);
 	void apply(SInt32 level);
 
 	vm_offset_t fObs = 0, fChan = 0, fCtrlObs = 0, fCtrl = 0;
@@ -264,6 +266,67 @@ AppleARMBacklight::display(bool on)
 	    ok ? "" : " (write failed)");
 }
 
+/*
+ * Patch 0932: iOS 27 CoreBrightness needs both to build its display (container):
+ * backlight-calibration-parameters {lMax/lMid/lMinProduct, lMax/lMid/lMinPanel: 16.16 nits} and
+ * backlight-marketing-table (OSData, uint32 16.16 nits; [0] = min, [50] = mid, [100] = max).
+ * LCD-class estimate 2 / 100 / 450 nits (not measured); geometric between the three points.
+ */
+#define BL_NITS_MIN     (2u << 16)
+#define BL_NITS_MID     (100u << 16)
+#define BL_NITS_MAX     (450u << 16)
+static const uint32_t bl_marketing_table[101] = {
+	0x00020000, 0x000229ab, 0x000256ba, 0x00028774, 0x0002bc25, 0x0002f520,
+	0x000332be, 0x0003755f, 0x0003bd6d, 0x00040b58, 0x00045f9a, 0x0004bab8,
+	0x00051d40, 0x000587cd, 0x0005fb06, 0x0006779f, 0x0006fe5c, 0x00079010,
+	0x00082da0, 0x0008d803, 0x00099043, 0x000a5782, 0x000b2ef8, 0x000c17f7,
+	0x000d13ec, 0x000e2463, 0x000f4b06, 0x001089a3, 0x0011e22f, 0x001356c5,
+	0x0014e9ad, 0x00169d5f, 0x00187486, 0x001a7206, 0x001c98fc, 0x001eecc9,
+	0x00217114, 0x002429cd, 0x00271b39, 0x002a49f7, 0x002dbb02, 0x003173c2,
+	0x00357a0b, 0x0039d42c, 0x003e88fa, 0x00439fd4, 0x004920b6, 0x004f1441,
+	0x005583c9, 0x005c7965, 0x00640000, 0x00670dca, 0x006a3373, 0x006d71b7,
+	0x0070c956, 0x00743b16, 0x0077c7c4, 0x007b7031, 0x007f3537, 0x008317b6,
+	0x00871894, 0x008b38be, 0x008f7928, 0x0093dad0, 0x00985eb9, 0x009d05ef,
+	0x00a1d185, 0x00a6c299, 0x00abda4e, 0x00b119d4, 0x00b68262, 0x00bc1537,
+	0x00c1d3a0, 0x00c7bef0, 0x00cdd886, 0x00d421cd, 0x00da9c39, 0x00e1494a,
+	0x00e82a8d, 0x00ef4198, 0x00f69012, 0x00fe17ab, 0x0105da21, 0x010dd942,
+	0x011616e6, 0x011e94f7, 0x0127556e, 0x01305a4f, 0x0139a5b3, 0x014339c1,
+	0x014d18b1, 0x015744cc, 0x0161c06e, 0x016c8e04, 0x0177b00f, 0x01832923,
+	0x018efbe9, 0x019b2b1e, 0x01a7b995, 0x01b4aa36, 0x01c20000
+};
+
+void
+AppleARMBacklight::publishCalibration(void)
+{
+	static const struct {
+		const char *key;
+		uint32_t    v;
+	} cal[] = {
+		{ "lMaxProduct", BL_NITS_MAX }, { "lMidProduct", BL_NITS_MID }, { "lMinProduct", BL_NITS_MIN },
+		{ "lMaxPanel", BL_NITS_MAX }, { "lMidPanel", BL_NITS_MID }, { "lMinPanel", BL_NITS_MIN },
+	};
+	OSDictionary *d = OSDictionary::withCapacity(sizeof(cal) / sizeof(cal[0]));
+	if (d) {
+		for (unsigned i = 0; i < sizeof(cal) / sizeof(cal[0]); i++) {
+			OSNumber *n = OSNumber::withNumber((unsigned long long)cal[i].v, 32);
+			if (n) {
+				d->setObject(cal[i].key, n);
+				n->release();
+			}
+		}
+		setProperty("backlight-calibration-parameters", d);
+		d->release();
+	}
+	OSData *t = OSData::withBytes(bl_marketing_table, sizeof(bl_marketing_table));
+	if (t) {
+		setProperty("backlight-marketing-table", t);
+		t->release();
+	}
+	IOLog("DRG BACKLIGHT: calibration %u/%u/%u nits, marketing table %u points\n",
+	    BL_NITS_MIN >> 16, BL_NITS_MID >> 16, BL_NITS_MAX >> 16,
+	    (unsigned)(sizeof(bl_marketing_table) / sizeof(bl_marketing_table[0])));
+}
+
 /* DrgFramebuffer (patch 0919): RequestPowerChange from backboardd. */
 extern "C" void
 drg_backlight_display(int on)
@@ -297,6 +360,7 @@ AppleARMBacklight::start(IOService *provider)
 	}
 	setProperty("backlight-control", kOSBooleanTrue);
 	publish(fValue);
+	publishCalibration();
 	gDrgBacklight = this;
 	registerService();
 	return true;
