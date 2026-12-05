@@ -12,7 +12,7 @@
  *
  * Arithmetic: the half operands are widened to double (FCVT Dd, Hn is ARMv8.0
  * and exact), the operation runs in double precision on the CPU under the
- * user's rounding mode and DN (drg_fp16_emul.s) and the result is narrowed back
+ * user's rounding mode and DN (drg_fp16_ops.s) and the result is narrowed back
  * with FCVT Hd, Dn (ARMv8.0). For add, sub, mul, div and sqrt this is correctly
  * rounded (53 >= 2 * 11 + 2); min/max/compare/round-to-integral are exact.
  * FPCR.FZ16: denormal half inputs become signed zeros (C), a result whose
@@ -63,7 +63,7 @@ struct drg_fp16_ctx {
 	uint32_t pad;
 };
 
-/* Assembly helpers (drg_fp16_emul.s); ARMv8.0 instructions only. a/b/c are
+/* Assembly helpers (drg_fp16_ops.s); ARMv8.0 instructions only. a/b/c are
  * the half operands as bit patterns (or an integer for the conversions); the
  * user's FPCR is used during the operation, *fpsr receives the new FPSR flags. */
 uint64_t drg_fp16_op(uint32_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t fpcr, uint32_t *fpsr);
@@ -160,7 +160,7 @@ flush_in(const struct drg_fp16_ctx *c, uint64_t h)
 }
 
 /*
- * Run op in double precision (drg_fp16_emul.s). nin = how many of a, b, d are
+ * Run op in double precision (drg_fp16_ops.s). nin = how many of a, b, d are
  * half inputs (from the left). The assembly applies FZ16 to a half result
  * (flush when the unrounded value is below 2^-14, UFC only).
  */

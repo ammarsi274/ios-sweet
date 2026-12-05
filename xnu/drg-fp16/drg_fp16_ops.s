@@ -1,6 +1,7 @@
 /*
  * DRG (Nokia 6.1 Plus, Kryo 260 = ARMv8.0): double-precision core of the
- * FEAT_FP16 emulation. See drg_fp16_emul.c for the decoder and the caller.
+ * FEAT_FP16 emulation. See drg_fp16_emul.c for the decoder and the caller. (Not named
+ * drg_fp16_emul.s: xnu names objects by basename, drg_fp16_emul.o is the C file's.)
  * ARMv8.0 instructions only (FCVT between half and double is ARMv8.0).
  *
  * uint64_t drg_fp16_op(uint32_t op, uint64_t a, uint64_t b, uint64_t c,

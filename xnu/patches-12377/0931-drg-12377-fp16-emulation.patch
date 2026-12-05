@@ -15,7 +15,7 @@ Run in the git tree (/root/port12377/git) with SRC=<ios-sweet>/xnu/drg-fp16.
 
 diff --git a/osfmk/arm64/drg_fp16_emul.c b/osfmk/arm64/drg_fp16_emul.c
 new file mode 100755
-index 0000000000000000000000000000000000000000..a0bdae2faa335347163b6ad05324f2788ae63031
+index 0000000000000000000000000000000000000000..516549a632a5d303dba84ebab76c4c048e68fdf5
 --- /dev/null
 +++ b/osfmk/arm64/drg_fp16_emul.c
 @@ -0,0 +1,873 @@
@@ -33,7 +33,7 @@ index 0000000000000000000000000000000000000000..a0bdae2faa335347163b6ad05324f278
 + *
 + * Arithmetic: the half operands are widened to double (FCVT Dd, Hn is ARMv8.0
 + * and exact), the operation runs in double precision on the CPU under the
-+ * user's rounding mode and DN (drg_fp16_emul.s) and the result is narrowed back
++ * user's rounding mode and DN (drg_fp16_ops.s) and the result is narrowed back
 + * with FCVT Hd, Dn (ARMv8.0). For add, sub, mul, div and sqrt this is correctly
 + * rounded (53 >= 2 * 11 + 2); min/max/compare/round-to-integral are exact.
 + * FPCR.FZ16: denormal half inputs become signed zeros (C), a result whose
@@ -84,7 +84,7 @@ index 0000000000000000000000000000000000000000..a0bdae2faa335347163b6ad05324f278
 +	uint32_t pad;
 +};
 +
-+/* Assembly helpers (drg_fp16_emul.s); ARMv8.0 instructions only. a/b/c are
++/* Assembly helpers (drg_fp16_ops.s); ARMv8.0 instructions only. a/b/c are
 + * the half operands as bit patterns (or an integer for the conversions); the
 + * user's FPCR is used during the operation, *fpsr receives the new FPSR flags. */
 +uint64_t drg_fp16_op(uint32_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t fpcr, uint32_t *fpsr);
@@ -181,7 +181,7 @@ index 0000000000000000000000000000000000000000..a0bdae2faa335347163b6ad05324f278
 +}
 +
 +/*
-+ * Run op in double precision (drg_fp16_emul.s). nin = how many of a, b, d are
++ * Run op in double precision (drg_fp16_ops.s). nin = how many of a, b, d are
 + * half inputs (from the left). The assembly applies FZ16 to a half result
 + * (flush when the unrounded value is below 2^-14, UFC only).
 + */
@@ -918,15 +918,16 @@ index 0000000000000000000000000000000000000000..30984265fdfe0b649ee43958b4607399
 +int drg_emulate_user_fp16(arm_saved_state_t *state, uint32_t instr);
 +
 +#endif /* _ARM64_DRG_FP16_EMUL_H_ */
-diff --git a/osfmk/arm64/drg_fp16_emul.s b/osfmk/arm64/drg_fp16_emul.s
+diff --git a/osfmk/arm64/drg_fp16_ops.s b/osfmk/arm64/drg_fp16_ops.s
 new file mode 100755
-index 0000000000000000000000000000000000000000..4de6ef75fe2ce95279f559916b34f8e173bc5e0d
+index 0000000000000000000000000000000000000000..d3654f9e28c851204867a4a057b0d8720f7ef54f
 --- /dev/null
-+++ b/osfmk/arm64/drg_fp16_emul.s
-@@ -0,0 +1,253 @@
++++ b/osfmk/arm64/drg_fp16_ops.s
+@@ -0,0 +1,254 @@
 +/*
 + * DRG (Nokia 6.1 Plus, Kryo 260 = ARMv8.0): double-precision core of the
-+ * FEAT_FP16 emulation. See drg_fp16_emul.c for the decoder and the caller.
++ * FEAT_FP16 emulation. See drg_fp16_emul.c for the decoder and the caller. (Not named
++ * drg_fp16_emul.s: xnu names objects by basename, drg_fp16_emul.o is the C file's.)
 + * ARMv8.0 instructions only (FCVT between half and double is ARMv8.0).
 + *
 + * uint64_t drg_fp16_op(uint32_t op, uint64_t a, uint64_t b, uint64_t c,
@@ -1204,7 +1205,7 @@ index 57fea0db09b5e1ab4b9fc6e35262b60a497e4860..7e3c7d9a412a1e4624f308fbe6f3f319
  
  	/*
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
-index a10a90554ae2a1514f6cf1bd3ed05af47ecadf14..07a05a17eec2f3a504100f11a5c9255c54e8d166 100644
+index a10a90554ae2a1514f6cf1bd3ed05af47ecadf14..47d6679cb87717917446422a7faf46a19e6cc8e3 100644
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
 @@ -54,6 +54,8 @@ osfmk/arm/arm_init.c	optional config_pmap_ppl
@@ -1212,7 +1213,7 @@ index a10a90554ae2a1514f6cf1bd3ed05af47ecadf14..07a05a17eec2f3a504100f11a5c9255c
  osfmk/arm64/drg_early.c	standard
  osfmk/arm64/drg_lse_emul.c	standard
 +osfmk/arm64/drg_fp16_emul.c	standard
-+osfmk/arm64/drg_fp16_emul.s	standard
++osfmk/arm64/drg_fp16_ops.s	standard
  osfmk/arm64/arm64_hypercall.c	standard
  osfmk/arm/io_map.c		standard
  osfmk/arm64/loose_ends.c	standard

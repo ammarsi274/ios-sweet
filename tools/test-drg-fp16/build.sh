@@ -5,7 +5,7 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); S=$D/../../xnu/drg-fp16; O=${TMPDIR:-/tmp}/test-drg-fp16; mkdir -p $O
 CF="--target=aarch64-none-elf -mcpu=cortex-a53 -O2 -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -DDRG_FP16_TEST"
 clang-21 $CF -c $S/drg_fp16_emul.c -o $O/c.o
-clang-21 $CF -c -x assembler-with-cpp $S/drg_fp16_emul.s -o $O/s.o
+clang-21 $CF -c -x assembler-with-cpp $S/drg_fp16_ops.s -o $O/s.o
 ld.lld-21 --image-base=0x10000 -Ttext=0x10000 -e 0 $O/c.o $O/s.o -o $O/fp16.elf
 # the emulator must contain no FP16 instruction itself
 # (16-bit loads/stores, fcvt between h and s/d and element moves are ARMv8.0)
