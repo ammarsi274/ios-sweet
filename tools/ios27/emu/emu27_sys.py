@@ -128,6 +128,9 @@ class Syscalls:
         # osfmk/kern/exclaves.c: DRG config_exclaves.h NCONFIG_EXCLAVES 0 -> KERN_NOT_SUPPORTED (46)
         self.note(f'  _exclaves_ctl_trap(op {self.arg(1):#x}) -> KERN_NOT_SUPPORTED (no CONFIG_EXCLAVES on DRG)')
         self.mret(46)
+    def mach_mach_generate_activity_id(self):     # osfmk/kern/ipc_misc? (kern/task_ident): ids from a counter, copyout to x2
+        self.__dict__.setdefault('act_id', 0x1000); self.act_id += self.arg(1) & 0xffffffff
+        self.P.w64(self.arg(2), self.act_id); self.mret(0)
     def mach__kernelrpc_mach_port_deallocate_trap(self): self.mret(0)
     def mach__kernelrpc_mach_port_mod_refs_trap(self): self.mret(0)
     def mach__kernelrpc_mach_port_destruct_trap(self): self.mret(0)
@@ -181,6 +184,34 @@ class Syscalls:
 
     def sys_abort_with_payload(self, ns, code, payload, plen, reason, flags):
         raise E.Stop(f'abort_with_payload ns {ns} code {code:#x} reason "{self.P.cstr(reason) if reason else ""}"')
+
+    # ------------------------------------------------------------ POSIX named semaphores (bsd/kern/posix_sem.c)
+    # sem_open returns a descriptor index (retval = indx); without O_CREAT a name not in the cache is ENOENT.
+    def sys_sem_open(self, name, oflag, mode, value, *a):
+        n = self.P.cstr(name); sems = self.__dict__.setdefault('sems', {})
+        print(f'  sem_open("{n}", oflag {oflag:#x}, value {value})')
+        if n not in sems:
+            if not oflag & 0x200: return self.ret(0, ENOENT)       # O_CREAT
+            sems[n] = {'value': value & 0xffffffff}
+        elif oflag & 0x200 and oflag & 0x800: return self.ret(0, 17)   # O_CREAT|O_EXCL -> EEXIST
+        return self.ret(self.newfd({'path': 'sem:' + n, 'host': None, 'dir': False, 'pos': 0, 'sem': sems[n]}))
+    def sys_sem_close(self, sem, *a): return self.sys_close(sem)
+    def sys_sem_unlink(self, name, *a):
+        return self.ret(0) if self.__dict__.setdefault('sems', {}).pop(self.P.cstr(name), None) else self.ret(0, ENOENT)
+    def sys_sem_post(self, sem, *a):
+        o = self.fileobj(sem)
+        if not o or 'sem' not in o: return self.ret(0, 22)
+        o['sem']['value'] += 1; return self.ret(0)
+    def sys_sem_trywait(self, sem, *a):
+        o = self.fileobj(sem)
+        if not o or 'sem' not in o: return self.ret(0, 22)
+        if o['sem']['value'] == 0: return self.ret(0, 35)          # EAGAIN
+        o['sem']['value'] -= 1; return self.ret(0)
+    def sys_sem_wait(self, sem, *a):
+        o = self.fileobj(sem)
+        if o and 'sem' in o and o['sem']['value'] == 0: raise E.Stop('sem_wait would block')
+        return self.sys_sem_trywait(sem)
+    sys_sem_wait_nocancel = sys_sem_wait
 
     # ------------------------------------------------------------ files
     def newfd(self, obj):
@@ -1552,6 +1583,9 @@ def _persona(self, op, flags, info, idp, idlen, path, *a):
     if op == 6:
         pid = struct.unpack('<i', self.P.rd(idp, 4))[0]
         self.note(f'  persona PIDINFO pid {pid} -> ESRCH')
+        return self.ret(0, ESRCH)
+    if op == 4:                                         # kpersona_get_syscall: persona_lookup(current id) -> NULL -> ESRCH
+        self.note('  persona GET -> ESRCH')
         return self.ret(0, ESRCH)
     raise E.Stop(f'persona op {op}: not modelled')
 

@@ -1,7 +1,19 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
-- **2026-12-05 (latest):** boot #10 = no panic: launchd up, SpringBoard restarting, ~14 daemons in crash loops.
+- **2026-12-05 (latest):** boot #12 = no panic; boot #11's mass self-SIGKILL fixed (iOS 27 posix_spawnattr stores
+  crash_count/throttle_timeout at +0xb4/+0xb8 where xnu-12377 reads kqworkloop limits -> kernel fatal-port SIGKILL;
+  set_crash_count_np store nop'd in cache .42). Now: backboardd SIGSEGV in CoreBrightness because the DRG
+  AppleARMBacklight lacks backlight-calibration-parameters / backlight-marketing-table -> SpringBoard exit(255);
+  audiomxd SIGILL on FP16 (ARMv8.2) in libBNNS. Details: drg/BOOTLOG.md.
+- **2026-12-05:** boot #11 = no panic; boot #10's crash loops gone (lsd, appprotectiond, mobileactivationd,
+  analyticsd, ...). Cause was proven from the phone's own logs (new read-only TWRP tools in F:/Nokia-HackiOs/scratch/sym:
+  hfsread.py, tracev3.py + lzbm.py, dsc_syms.py, dis2.py): DRG kernel mach_port_is_connection_for_service -> 46 (no
+  mach-msg filter callbacks) -> libxpc rejected every check-in; AMFI __mac_syscall 0x66 ENOPOLICY -> libxpc LWCR
+  os_crash. Fixed in place in cache .01 (3 instructions + 2 page hashes, /root/dsc27s). New blocker: ~26 s after boot
+  nearly all daemons exit 'SIGKILL sent by itself' (cause not yet proven); cryptexd needs ADT /defaults.
+  Kernel equivalents for a later CI: answer 46 as success/filter 0, answer AMFI 0x66. Details: drg/BOOTLOG.md.
+- **2026-12-05:** boot #10 = no panic: launchd up, SpringBoard restarting, ~14 daemons in crash loops.
   Fixed on the way (in place on userdata, no CI): FIPS MAC (boot #8 stop) and libsystem_darwin's
   lockdown_mode_state_public sysctl (boot #9 launchd abort, proven in the emulator, commit 6b22992). Current state
   and next steps: F:/Nokia-HackiOs/HANDOFF-PROMPT.md; details: drg/BOOTLOG.md.
