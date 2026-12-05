@@ -68,9 +68,15 @@ enum {
 	kDrgFBNotifications           = 72,
 };
 
-#define DRG_FB_SWAP_REC_SIZE          0x46c
+/* iOS 27 IOMobileFramebuffer swap record (kern_SwapEnd: obj + 0x18, 0x6e0 bytes; iOS 16.7: 0x46c). */
+#define DRG_FB_SWAP_REC_SIZE          0x6e0
+#define DRG_FB_REC_SWAP_ID            0x98    /* u32 */
+#define DRG_FB_REC_LAYER_ID           0x9c    /* u32 surface id per layer */
+#define DRG_FB_REC_SRC_RECT           0xac    /* int32 x, y, w, h per layer */
+#define DRG_FB_REC_DST_RECT           0x10c   /* int32 x, y, w, h per layer */
+#define DRG_FB_REC_LAYER_MASK         0x14c   /* u32, bit per enabled layer */
 #define DRG_FB_LAYERS                 4
-#define DRG_FB_NOTIFY_TYPES           8
+#define DRG_FB_NOTIFY_TYPES           12      /* iOS 27 types 0-11 */
 #define DRG_FB_NOTIFY_VSYNC           5
 #define DRG_FB_VSYNC_US               16667
 #define DRG_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
@@ -239,12 +245,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	};
 
 	IOLockLock(fb->fLock);
-	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
-		IOMobileFramebufferUserClient *client =
-		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
-		client->notify(DRG_FB_NOTIFY_VSYNC, values, 6);
-	}
 	if (fb->fPowerOff) {
+		for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+			IOMobileFramebufferUserClient *client =
+			    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+			client->notify(DRG_FB_NOTIFY_VSYNC, values, 6);
+		}
 		/* Fade out: halve every channel each vsync, then black, then idle. */
 		uint32_t step = fb->fFadeStep;
 		if (step <= 6) {
@@ -278,6 +284,19 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		drg_perf_fb(mach_absolute_time() - t0);
 		IOFreeData(rec, DRG_FB_SWAP_REC_SIZE);
 	}
+	/*
+	 * Boot #51 (60 Hz, a copy every tick): the wallpaper broke up (lines,
+	 * white, half old) while swiping. Clients take the vsync as leave to draw
+	 * into buffers they swapped earlier; it went out before the copy, so they
+	 * drew into surfaces the copy was still reading. Now after it.
+	 */
+	IOLockLock(fb->fLock);
+	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+		IOMobileFramebufferUserClient *client =
+		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+		client->notify(DRG_FB_NOTIFY_VSYNC, values, 6);
+	}
+	IOLockUnlock(fb->fLock);
 	sender->setTimeoutUS(DRG_FB_VSYNC_US);
 }
 
@@ -432,7 +451,7 @@ drg_fb_blit_scaled(uintptr_t panel, uint32_t panel_bpr, uint32_t pw, uint32_t ph
 void
 AppleCLCD::present(const uint8_t *rec)
 {
-	uint32_t mask = get32(rec, 0x104);
+	uint32_t mask = get32(rec, DRG_FB_REC_LAYER_MASK);
 
 
 	if (!fConsolePaused) {
@@ -447,9 +466,9 @@ AppleCLCD::present(const uint8_t *rec)
 
 	uint32_t drawn = 0;
 	for (uint32_t layer = 0; layer < DRG_FB_LAYERS; layer++) {
-		uint32_t id = get32(rec, 0x54 + 4 * layer);
-		const uint8_t *a = rec + 0x64 + 16 * layer;
-		const uint8_t *b = rec + 0xc4 + 16 * layer;
+		uint32_t id = get32(rec, DRG_FB_REC_LAYER_ID + 4 * layer);
+		const uint8_t *a = rec + DRG_FB_REC_SRC_RECT + 16 * layer;
+		const uint8_t *b = rec + DRG_FB_REC_DST_RECT + 16 * layer;
 		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
 		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
@@ -461,7 +480,7 @@ AppleCLCD::present(const uint8_t *rec)
 		if (drg_fb_swaps_logged < 16) {
 			drg_fb_swaps_logged++;
 			IOLog("DRG FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
-			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
+			    get32(rec, DRG_FB_REC_SWAP_ID), layer, id, s ? s->width : 0, s ? s->height : 0,
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
@@ -629,16 +648,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		outCount = 1;
 		break;
 	case kDrgFBNotifications:
-		if (args->scalarInputCount >= 3 && args->scalarInput[2] < DRG_FB_NOTIFY_TYPES) {
-			uint32_t type = (uint32_t)args->scalarInput[2];
-			IOLockLock(fFB->fLock);
-			fFunc[type] = args->scalarInput[0];
-			fRefcon[type] = args->scalarInput[1];
-			IOLockUnlock(fFB->fLock);
+		/* iOS 27 kern_EnableNotifications: scalars {callback, refcon, type, 0}. */
+		if (args->scalarInputCount >= 3) {
+			uint64_t type = args->scalarInput[2];
+			if (type < DRG_FB_NOTIFY_TYPES) {
+				IOLockLock(fFB->fLock);
+				fFunc[type] = args->scalarInput[0];
+				fRefcon[type] = args->scalarInput[1];
+				IOLockUnlock(fFB->fLock);
+			}
 			char name[32];
 			proc_selfname(name, sizeof(name));
-			IOLog("DRG FB: %s notifications type %u %s\n", name, type,
-			    args->scalarInput[0] ? "on" : "off");
+			IOLog("DRG FB: %s notifications type %llu %s%s\n", name, type,
+			    args->scalarInput[0] ? "on" : "off", type < DRG_FB_NOTIFY_TYPES ? "" : " (unknown type)");
 		}
 		break;
 	case kDrgFBRequestPowerChange:

@@ -1,0 +1,98 @@
+xnu-12377 port: NEW: 0934: DRG AppleCLCD reads the iOS 27 IOMobileFramebuffer swap record (0x6e0 bytes, fields +0x48).
+
+Proven (iOS 27 boot #17 + IOMobileFramebuffer disassembly, dsc27r 0x22d458000.., 2026-12-05):
+- Boot #17 (0933): IOSurface works (SpringBoard / backboardd create 1125x2436 surfaces), backboardd swaps
+  (sel 4 / sel 5 "in 0/1760"), the panel stays black: no "DRG FB: swap .. layer" line, i.e. present() found
+  no enabled layer.
+- kern_SwapEnd (0x22d459334): IOConnectCallStructMethod(sel 5, obj + 0x18, 0x6e0). kern_SwapBegin stores the
+  swap id at obj + 0xb0 (record 0x98). kern_SwapSetLayer (0x22d4598f4, layer < 4): surface id at obj + 0xb4 + 4L
+  (record 0x9c), enable bit 1 << L at obj + 0x164 (record 0x14c), source rect {x, y, w, h} int32 at obj + 0xc4 +
+  16L (record 0xac), destination rect at obj + 0x124 + 16L (record 0x10c). iOS 16.7 had 0x50 / 0x54 / 0x104 /
+  0x64 / 0xc4: every field moved by +0x48. The old mask offset 0x104 is now record 0xec + 4L (set to 1 per
+  layer) / 0x11c..: layer 0 and 1 masks read 0, so nothing was drawn.
+- kern_EnableNotifications (0x22d48a670): sel 72 scalars {callback, refcon, type, 0}; types 0-11
+  (0 hot plug, 1 power, 3 frame info, 4 CRC, 5 vsync, 6 need swap, 7 relbufinfo, 8 prox sensing, 9 DCP reset,
+  10 APT quanta, 11 genlock). backboardd's one sel 72 call in boot #17 had a type >= 8 (rejected silently):
+  accept and log all 12.
+
+diff --git a/iokit/Kernel/arm/DrgFramebuffer.cpp b/iokit/Kernel/arm/DrgFramebuffer.cpp
+index bfde6cfa9cfc14e44ff055225c3ae98cf63b8783..94b9cebfc67d373ec33d77a957e9a469f74a9c6e 100644
+--- a/iokit/Kernel/arm/DrgFramebuffer.cpp
++++ b/iokit/Kernel/arm/DrgFramebuffer.cpp
+@@ -68,9 +68,15 @@ enum {
+ 	kDrgFBNotifications           = 72,
+ };
+ 
+-#define DRG_FB_SWAP_REC_SIZE          0x46c
++/* iOS 27 IOMobileFramebuffer swap record (kern_SwapEnd: obj + 0x18, 0x6e0 bytes; iOS 16.7: 0x46c). */
++#define DRG_FB_SWAP_REC_SIZE          0x6e0
++#define DRG_FB_REC_SWAP_ID            0x98    /* u32 */
++#define DRG_FB_REC_LAYER_ID           0x9c    /* u32 surface id per layer */
++#define DRG_FB_REC_SRC_RECT           0xac    /* int32 x, y, w, h per layer */
++#define DRG_FB_REC_DST_RECT           0x10c   /* int32 x, y, w, h per layer */
++#define DRG_FB_REC_LAYER_MASK         0x14c   /* u32, bit per enabled layer */
+ #define DRG_FB_LAYERS                 4
+-#define DRG_FB_NOTIFY_TYPES           8
++#define DRG_FB_NOTIFY_TYPES           12      /* iOS 27 types 0-11 */
+ #define DRG_FB_NOTIFY_VSYNC           5
+ #define DRG_FB_VSYNC_US               16667
+ #define DRG_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+@@ -445,7 +451,7 @@ drg_fb_blit_scaled(uintptr_t panel, uint32_t panel_bpr, uint32_t pw, uint32_t ph
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+-	uint32_t mask = get32(rec, 0x104);
++	uint32_t mask = get32(rec, DRG_FB_REC_LAYER_MASK);
+ 
+ 
+ 	if (!fConsolePaused) {
+@@ -460,9 +466,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 
+ 	uint32_t drawn = 0;
+ 	for (uint32_t layer = 0; layer < DRG_FB_LAYERS; layer++) {
+-		uint32_t id = get32(rec, 0x54 + 4 * layer);
+-		const uint8_t *a = rec + 0x64 + 16 * layer;
+-		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		uint32_t id = get32(rec, DRG_FB_REC_LAYER_ID + 4 * layer);
++		const uint8_t *a = rec + DRG_FB_REC_SRC_RECT + 16 * layer;
++		const uint8_t *b = rec + DRG_FB_REC_DST_RECT + 16 * layer;
+ 		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+ 		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+ 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
+@@ -474,7 +480,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (drg_fb_swaps_logged < 16) {
+ 			drg_fb_swaps_logged++;
+ 			IOLog("DRG FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+-			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++			    get32(rec, DRG_FB_REC_SWAP_ID), layer, id, s ? s->width : 0, s ? s->height : 0,
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+@@ -642,16 +648,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kDrgFBNotifications:
+-		if (args->scalarInputCount >= 3 && args->scalarInput[2] < DRG_FB_NOTIFY_TYPES) {
+-			uint32_t type = (uint32_t)args->scalarInput[2];
+-			IOLockLock(fFB->fLock);
+-			fFunc[type] = args->scalarInput[0];
+-			fRefcon[type] = args->scalarInput[1];
+-			IOLockUnlock(fFB->fLock);
++		/* iOS 27 kern_EnableNotifications: scalars {callback, refcon, type, 0}. */
++		if (args->scalarInputCount >= 3) {
++			uint64_t type = args->scalarInput[2];
++			if (type < DRG_FB_NOTIFY_TYPES) {
++				IOLockLock(fFB->fLock);
++				fFunc[type] = args->scalarInput[0];
++				fRefcon[type] = args->scalarInput[1];
++				IOLockUnlock(fFB->fLock);
++			}
+ 			char name[32];
+ 			proc_selfname(name, sizeof(name));
+-			IOLog("DRG FB: %s notifications type %u %s\n", name, type,
+-			    args->scalarInput[0] ? "on" : "off");
++			IOLog("DRG FB: %s notifications type %llu %s%s\n", name, type,
++			    args->scalarInput[0] ? "on" : "off", type < DRG_FB_NOTIFY_TYPES ? "" : " (unknown type)");
+ 		}
+ 		break;
+ 	case kDrgFBRequestPowerChange:
