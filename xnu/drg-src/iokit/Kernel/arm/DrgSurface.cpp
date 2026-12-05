@@ -1,14 +1,15 @@
 /*
  * Built-in IOSurface for DRG.
  *
- * Apple's IOSurface kext is closed. IOSurface.framework (iOS 16.7) finds
+ * Apple's IOSurface kext is closed. IOSurface.framework (iOS 27) finds
  * IOServiceNameMatching("IOCoreSurfaceRoot"), opens it with type 0 and
  * talks to the user client below:
  *
- *   sel 13  limits: struct out 0x18, u16 at +0x16 must be 1 (ABI version),
- *           +0 offset alignment mask, +4 bytes-per-row alignment mask
+ *   sel 13  limits: struct out 0x28, u16 at +0x22 must be 1 (ABI version),
+ *           +0 offset alignment mask, +4 bytes-per-row alignment mask,
+ *           +8/+0x10/+0x18 max bytes per row / width / height, +0x20 detach mode
  *   sel 0   create: scalar [parent id], struct in = serialized property
- *           dictionary (binary or XML), struct out = lock result (0xa68)
+ *           dictionary (binary or XML), struct out = lock result (0xc68)
  *   sel 4   lookup by id: scalar [id], struct out = lock result
  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
@@ -61,7 +62,9 @@ enum {
 	kDrgSurfaceTrapReleaseFailed  = 5,
 };
 
-#define DRG_SURFACE_RESULT_SIZE       0xa68
+#define DRG_SURFACE_RESULT_SIZE       0xc68   /* iOS 27; iOS 16.7 was 0xa68 */
+#define DRG_SURFACE_RESULT_PLANES     0x88    /* first plane record in the lock result */
+#define DRG_SURFACE_RESULT_PLANE_SIZE 0x98
 #define DRG_SURFACE_MAX_ID            4096
 #define DRG_SURFACE_MAX_DIM           16384
 #define DRG_SURFACE_MAX_ALLOC         (256u << 20)
@@ -573,7 +576,11 @@ put64(uint8_t *p, uint32_t off, uint64_t v)
 	memcpy(p + off, &v, 8);
 }
 
-/* IOSurface.framework's lock result (copied to IOSurfaceClient + 0x68). */
+/*
+ * IOSurface.framework's lock result (iOS 27: copied to IOSurfaceClient + 0x70; the
+ * IOSurfaceClientGet* accessors read client offset = result offset + 0x70). Plane record
+ * +0x6c (compression type) stays 0: 1 makes GetBaseAddress / GetBytesPerRow return 0.
+ */
 static void
 drg_surface_fill_result(DrgSurface *s, DrgSurfaceRef *ref, uint8_t *out)
 {
@@ -582,31 +589,30 @@ drg_surface_fill_result(DrgSurface *s, DrgSurfaceRef *ref, uint8_t *out)
 	put64(out, 0x08, ref->state->getAddress());
 	put64(out, 0x10, ref->state->getAddress() + DRG_SURFACE_TIMESTAMPS);
 	put32(out, 0x18, s->id);
-	put32(out, 0x1c, s->allocSize);
-	put32(out, 0x20, s->width);
-	put32(out, 0x24, s->height);
-	put32(out, 0x28, s->bytesPerRow);
-	put32(out, 0x2c, s->offset);
-	put32(out, 0x30, s->pixelFormat);
-	put32(out, 0x34, s->allocSize);
-	put32(out, 0x38, s->planeCount);
-	memcpy(out + 0x40, &s->bytesPerElement, 2);
-	out[0x42] = s->elementWidth;
-	out[0x43] = s->elementHeight;
-	put32(out, 0x44, s->cacheMode);
-	put32(out, 0x50, s->parentID);
-	put32(out, 0x54, 1);
-	for (uint32_t i = 0; i < s->planeCount; i++) {
-		uint8_t *p = out + 0x68 + i * 0x80;
+	put64(out, 0x20, s->allocSize);
+	put64(out, 0x28, s->width);
+	put64(out, 0x30, s->height);
+	put64(out, 0x38, s->bytesPerRow);
+	put64(out, 0x40, s->offset);
+	put32(out, 0x48, s->pixelFormat);
+	put32(out, 0x58, s->planeCount);
+	memcpy(out + 0x60, &s->bytesPerElement, 2);
+	out[0x62] = s->elementWidth;
+	out[0x63] = s->elementHeight;
+	put32(out, 0x64, s->cacheMode);
+	put32(out, 0x70, s->parentID);
+	put32(out, 0x74, 1);                    /* slice count */
+	for (uint32_t i = 0; i < s->planeCount && i < DRG_SURFACE_MAX_PLANES; i++) {
+		uint8_t *p = out + DRG_SURFACE_RESULT_PLANES + i * DRG_SURFACE_RESULT_PLANE_SIZE;
 		const struct drg_surface_plane *pl = &s->planes[i];
-		put32(p, 0x00, pl->width);
-		put32(p, 0x04, pl->height);
-		put32(p, 0x08, pl->bytesPerRow);
-		put32(p, 0x0c, pl->offset);
-		put32(p, 0x14, pl->size);
-		memcpy(p + 0x18, &pl->bytesPerElement, 2);
-		p[0x1a] = pl->elementWidth;
-		p[0x1b] = pl->elementHeight;
+		put64(p, 0x00, pl->width);
+		put64(p, 0x08, pl->height);
+		put64(p, 0x18, pl->offset);
+		put64(p, 0x20, pl->bytesPerRow);
+		put64(p, 0x28, pl->size);
+		memcpy(p + 0x30, &pl->bytesPerElement, 2);
+		p[0x32] = pl->elementWidth;
+		p[0x33] = pl->elementHeight;
 	}
 }
 
@@ -741,10 +747,19 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	switch (selector) {
 	case kDrgSurfaceLimits: {
-		uint8_t limits[0x18] = { 0 };
+		/*
+		 * iOS 27 (__ioSurfaceConnectInternal_block_invoke): 0x28 bytes, u16 +0x22 == 1 or the
+		 * framework closes the connection ("version mismatch", boot #16). +0x20 detach mode
+		 * stays 0: with 1 the framework writes detach codes and timestamps through the
+		 * timestamps pointer into our read-only state page.
+		 */
+		uint8_t limits[0x28] = { 0 };
 		put32(limits, 0x0, DRG_SURFACE_ROW_ALIGN - 1);
 		put32(limits, 0x4, DRG_SURFACE_ROW_ALIGN - 1);
-		limits[0x16] = 1;
+		put64(limits, 0x08, (uint64_t)DRG_SURFACE_MAX_DIM * 16);   /* max bytes per row */
+		put64(limits, 0x10, DRG_SURFACE_MAX_DIM);                   /* max width */
+		put64(limits, 0x18, DRG_SURFACE_MAX_DIM);                   /* max height */
+		limits[0x22] = 1;
 		drg_surf_log_once("sel", selector);
 		return drg_struct_out(args, limits, sizeof(limits));
 	}
