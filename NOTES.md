@@ -1,7 +1,11 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
-- **2026-12-03 (latest):** boot #7 = SIGILL, cause and 3 follow-on stops proven offline; fixes: cache
+- **2026-12-05 (latest):** boot #10 = no panic: launchd up, SpringBoard restarting, ~14 daemons in crash loops.
+  Fixed on the way (in place on userdata, no CI): FIPS MAC (boot #8 stop) and libsystem_darwin's
+  lockdown_mode_state_public sysctl (boot #9 launchd abort, proven in the emulator, commit 6b22992). Current state
+  and next steps: F:/Nokia-HackiOs/HANDOFF-PROMPT.md; details: drg/BOOTLOG.md.
+- **2026-12-03:** boot #7 = SIGILL, cause and 3 follow-on stops proven offline; fixes: cache
   `/root/dsc27q` (WSL; resolver_help + stub islands) and kernel patch 0930 (committed 9c9f874, compiled locally,
   NOT pushed, no CI). Emulator `tools/ios27/emu/emu27.py --cache-dir /root/dsc27q --pager-0930 --sandbox-0930
   [--trace-syscalls]` (run in WSL; root = /root/r27/stage) reaches launchd's first posix_spawn (/sbin/fsck -qL).
