@@ -1,0 +1,41 @@
+xnu-12377 port: NEW: 0938: DRG HID marks touch events as display-integrated (iOS 27 routes them as direct touches, not trackpad).
+
+Proven (boot #19 log + backboardd / BackBoardHIDEventFoundation disassembly, dsc27r, 2026-12-05):
+- Boot #19 (0935 kernel): backboardd attaches DrgHIDTouch (senderID 0x100000134, page 0xD usage 0x4, builtIn),
+  counts the digitizer events, but no touch reaches any app; no "main screen digitizer is missing" /
+  "ignoring digitizer event from non-digitizer sender" errors (so the service is found).
+- -[BKHIDDirectTouchEventProcessor processEvent:sender:dispatcher:] (0x22d4deef8) calls
+  -_determineServiceForEvent:sender:fromTouchPad: (0x22d4dd0a0). For a digitizer event (type 11) that sets
+  fromTouchPad = (IOHIDEventGetIntegerValue(event, 0xb0019 = kIOHIDEventFieldDigitizerIsDisplayIntegrated) == 0).
+  fromTouchPad -> [BKTouchPadManager processEvent:...] (trackpad / pointer path) and return;
+  -_handleDirectTouchEvent:service: (direct touch, hit test, delivery to SpringBoard/apps) is never called.
+- iOS 27 IOKit IOHIDEventGetIntegerValue(0xb0019) = bit 19 of the event options word (offset 8)
+  (_IOHIDEventGetIntegerValueWithOptions 0x18f57d29c: ldr w8,[x8,#8]; ubfx x0,x8,#19,#1). In our kernel that is
+  IOHIDDigitizerEventData.options.displayIntegrated (kIOHIDTransducerDisplayIntegrated 0x80000), which 0935
+  copies unchanged to the wire record. DrgHID never sets it (only the service property "DisplayIntegrated"),
+  so every touch went down the trackpad path and was dropped.
+- -[BKDirectTouchState handlePathCollectionEvent:] also copies this field into the events it sends to apps.
+Fix: DrgHIDTouch::touch sets kIOHIDEventFieldDigitizerIsDisplayIntegrated on the collection event and on every
+finger child.
+
+diff --git a/iokit/Kernel/arm/hid/DrgHID.cpp b/iokit/Kernel/arm/hid/DrgHID.cpp
+index a2a85bdb7e4449d9880605f937f24b581481f653..0b26fc90f5b3c0a28b70bfdc334222b9d7501d7d 100644
+--- a/iokit/Kernel/arm/hid/DrgHID.cpp
++++ b/iokit/Kernel/arm/hid/DrgHID.cpp
+@@ -485,6 +485,8 @@ DrgHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
++	/* DRG 0938: iOS 27 backboardd sends digitizer events without this bit to the trackpad path. */
++	collection->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, TRUE);
+ 
+ 	UInt32 cmask = 0;
+ 	for (int i = 0; i < DRG_TOUCH_FINGERS; i++) {
+@@ -515,6 +517,7 @@ DrgHIDTouch::touch(int finger, bool down, int x, int y)
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerTouch, d);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, mask);
++		child->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, TRUE);
+ 		collection->appendChild(child);
+ 		child->release();
+ 		cmask |= mask;
