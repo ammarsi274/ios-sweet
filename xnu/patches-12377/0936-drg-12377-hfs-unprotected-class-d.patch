@@ -1,0 +1,51 @@
+xnu-12377 port: NEW: 0936: DRG HFS reports data-protection class D (None) on a volume mounted without content protection.
+
+Proven (iOS 27 boot #18 + dsc27r disassembly, 2026-12-05):
+- Boot #18: PosterBoard "Beginning migration to Version 59" -> "Failed to migrate to Version 61 from 59" ->
+  "could not initialize data store ... Data store could not be created"; SpringBoard "no last active lock
+  poster found", "Scene was nil; cannot update poster scene" x25: no poster / wallpaper is ever drawn.
+  On disk PRBPosterExtensionDataStore/59 has Extensions + GalleryCache (the dirs were created).
+- +[PBFPosterExtensionDataStoreMigrator migrateDataStoreAtBaseURL:...] (0x2233c664c): the version-59 step
+  ends with __PBFDetermineDataStoreViabilityForVersionWithinBaseURL (0x2233c23bc); false -> 0x2233c7c48
+  "Failed to migrate". Viability checks every store dir with
+  -[NSURL pbf_URLIsReachableAndConformToResourceValues:] against _PFPosterPathURLResourceValues =
+  { NSURLIsReadableKey: YES, NSURLFileProtectionKey: NSURLFileProtectionNone } (BSEqualObjects).
+- CoreServicesInternal parseAttributeBuffer (0x197e59a6c) stores getattrlist ATTR_CMN_DATA_PROTECT_FLAGS
+  (commonattr bit 30) at _FileAttributes+0x30; createFileProtectionValue (0x197e6948c) maps 1..4 to
+  Complete / CompleteUnlessOpen / CompleteUntilFirstUserAuthentication / None, anything else to nil.
+- Our HFS (/ is mounted without MNT_CPROTECT; securityd: "volume does not support data protection")
+  returns class 0: hfs_vnop_getattr (no cp entry -> 0) and the bulk path (cp_vnode_getclass -> ENOTSUP,
+  packed as 0). 0 -> nil != None -> the store is never viable.
+Fix: on a mount without MNT_CPROTECT report PROTECTION_CLASS_D (4), which is what such a volume is
+(no protection). Protected mounts are unchanged.
+
+diff --git a/bsd/drg_hfs/core/hfs_attrlist.c b/bsd/drg_hfs/core/hfs_attrlist.c
+index e92e370d5e8addd2eff5c514bcc4629062b21995..477a9d64d6b5db0612424cac2b38cba783c7eb70 100644
+--- a/bsd/drg_hfs/core/hfs_attrlist.c
++++ b/bsd/drg_hfs/core/hfs_attrlist.c
+@@ -474,6 +474,10 @@ hfs_readdirattr_internal(struct vnode *dvp, struct attrlist *alist,
+ 				if (!cp_vnode_getclass(vp, &class)) {
+ 					VATTR_RETURN(vap, va_dataprotect_class,
+ 					    (uint32_t)class);
++				} else if (!cp_fs_protected(VTOVFS(vp))) {
++					/* DRG 0936: unprotected mount = class D (NSURLFileProtectionNone). */
++					VATTR_RETURN(vap, va_dataprotect_class,
++					    PROTECTION_CLASS_D);
+ 				}
+ 			}
+ #endif
+diff --git a/bsd/drg_hfs/core/hfs_vnops.c b/bsd/drg_hfs/core/hfs_vnops.c
+index cd5a56aa74f6dae8b8e2e6760e5bb0bf2d2d9fd3..add50aff85257a3c1e70005a1f53c5a16eee34fc 100644
+--- a/bsd/drg_hfs/core/hfs_vnops.c
++++ b/bsd/drg_hfs/core/hfs_vnops.c
+@@ -1151,7 +1151,9 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
+ 
+ #if CONFIG_PROTECT
+ 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+-    		vap->va_dataprotect_class = cp->c_cpentry ? CP_CLASS(cp->c_cpentry->cp_pclass) : 0;
++    		/* DRG 0936: no content protection on this mount = class D (iOS: NSURLFileProtectionNone). */
++    		vap->va_dataprotect_class = cp->c_cpentry ? CP_CLASS(cp->c_cpentry->cp_pclass) :
++    		    (cp_fs_protected(VTOVFS(vp)) ? 0 : PROTECTION_CLASS_D);
+     		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+     	} 	
+ #endif
