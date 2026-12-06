@@ -1,0 +1,110 @@
+xnu-12377 port: NEW: 0940: DRG HID queue entries carry one IOHIDSystemQueueElement header per event record (iOS 27 drops every
+digitizer child otherwise, so backboardd never sees a finger: no touch at all).
+
+Proven (boot #21 unified log + iOS 27 dyld cache disassembly, dsc27r, 2026-12-06):
+- Kernel: "DRG HID: touch 0 down at 573,2234" etc.; backboardd: "digitizer attached (sender 100000134)",
+  BKDirectTouchState init, "touchstats 100000134-<main> ... averageProcessingTime 291 us": the collection events
+  reach -[BKDirectTouchState handlePathCollectionEvent:].
+- backboardd's TouchEvents log category is persisted (its "init:", "digitizer attached", "soft cancel on display",
+  "canceling events for suppression" lines are in the log), yet none of its default-level per-touch lines appear:
+  "[%llX] contact %d presence" (every touch down, _contactsFromPathCollection 0x22d4e2a24), "ignoring touch
+  event" (0x22d4e1640), "cancel received from HID" (0x22d4e09dc). The only silent exit left before contact
+  creation is 0x22d4e0904: BKDigitizer::PathSubeventIterator::FetchNext (IOHIDEventGetChildren) finds no child.
+- iOS 27 IOHIDEventQueueDequeueCopy (0x18f579fa4) parses each queue entry with IOHIDEventCreateWithBytesInternal
+  = __IOHIDEventCreateWithBytesHelper(.., mode 0) (0x18f57a1f4). In mode 0 EVERY event record is preceded by its
+  own 0x1c-byte header {timeStamp, senderID, options, attributeLength, eventCount} (0x18f57a250: header at the
+  current offset, record at offset + 0x1c + attributeLength); only mode 1 (IOHIDEventCreateWithBytes) reads a
+  single header. Our IOHIDEvent::readBytes writes one header, then parent and children back to back: the parser
+  takes the first child's bytes as a header, its "attributeLength" (upper half of the X double) runs past the
+  entry, and it returns the parent alone, with no error log.
+- Offline (scratch/ios-emu/hidqueue.py, Apple's helper in unicorn): today's layout -> root with 0 children, 0 errors
+  (1, 2 and 3 fingers); one header per record -> root with 1/2/3 children, records, timestamp and sender exact.
+Fix: readBytes (the queue writer; also the copyEvent reply, where our services never return a collection) writes the
+top-level header before every child record too; getLength(count) counts those headers. createBytes (single header,
+IOHIDEventCreateWithBytes mode 1) is unchanged.
+
+diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.cpp b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+index 007b75bb0962adf75a6c7e8052c7694b9fac6da2..435a7a7eb694ed04d87716127f7f367bddb62072 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+@@ -1635,7 +1635,12 @@ IOByteCount IOHIDEvent::getLength(UInt32 * count)
+ 
+         for(i=0 ;i<childCount; i++) {
+             if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
++#if defined(DRG)
++                /* DRG 0940: iOS 27 reads a queue header before every record, children included. */
++                length += child->getLength(count);
++#else
+                 length += child->getLength(count) - sizeof(IOHIDSystemQueueElement);
++#endif
+             }
+         }
+     }
+@@ -1819,9 +1824,52 @@ IOByteCount IOHIDEvent::readBytes(void * bytes, IOByteCount withLength)
+     //bytes += sizeof(IOHIDSystemQueueElement);
+     withLength -= sizeof(IOHIDSystemQueueElement);
+ 
++#if defined(DRG)
++    return drgAppendQueueBytes((UInt8 *)queueElement->payload, withLength, queueElement);
++#else
+     return appendBytes((UInt8 *)queueElement->payload, withLength);
++#endif
+ }
+ 
++#if defined(DRG)
++//==============================================================================
++// IOHIDEvent::drgAppendQueueBytes
++// DRG 0940: iOS 27 IOHIDEventQueueDequeueCopy -> __IOHIDEventCreateWithBytesHelper(mode 0) expects
++// [header][record] for EVERY event of the entry; with one header it keeps the parent and drops all children.
++// Each child gets a copy of the top-level header (same timestamp, sender, options; attributeLength 0).
++//==============================================================================
++IOByteCount IOHIDEvent::drgAppendQueueBytes(UInt8 * bytes, IOByteCount withLength, const void * header)
++{
++    IOByteCount size = drg_hid_wire_size(_data);
++
++    if ( size > withLength )
++        return 0;
++
++    drg_hid_wire_write(_data, bytes);
++
++    if ( _children )
++    {
++        UInt32          i, childCount;
++        IOHIDEvent *    child;
++
++        childCount = _children->getCount();
++
++        for(i=0 ;i<childCount; i++) {
++            if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
++                if ( withLength - size < sizeof(IOHIDSystemQueueElement) )
++                    break;
++                bcopy(header, bytes + size, sizeof(IOHIDSystemQueueElement));
++                ((IOHIDSystemQueueElement *)(bytes + size))->attributeLength = 0;
++                size += sizeof(IOHIDSystemQueueElement);
++                size += child->drgAppendQueueBytes(bytes + size, withLength - size, header);
++            }
++        }
++    }
++
++    return size;
++}
++#endif /* DRG */
++
+ OSData *IOHIDEvent::createBytes()
+ {
+     OSData *result = NULL;
+diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.h b/iokit/Kernel/arm/hid/IOHIDEvent.h
+index 0cbf51e82606ec07d6da1208e9a06a9dce148ad4..f4bab33dccd6ba17a08cb96b59bac6f01539d93d 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.h
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.h
+@@ -76,6 +76,10 @@ class IOHIDEvent : public OSObject
+     bool initWithTypeTimeStamp(IOHIDEventType type, UInt64 timeStamp, IOOptionBits options = 0, IOByteCount additionalCapacity=0);
+     IOByteCount getLength(UInt32 * eventCount);
+     IOByteCount appendBytes(UInt8 * bytes, IOByteCount withLength);
++#if defined(DRG)
++    /* DRG 0940: queue layout, the 0x1c-byte header (IOHIDSystemQueueElement) repeated before every child record. */
++    IOByteCount drgAppendQueueBytes(UInt8 * bytes, IOByteCount withLength, const void * header);
++#endif
+     
+     static IOHIDEvent * _axisEvent (    IOHIDEventType          type,
+                                         UInt64                  timeStamp,

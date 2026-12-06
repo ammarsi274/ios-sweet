@@ -1635,7 +1635,12 @@ IOByteCount IOHIDEvent::getLength(UInt32 * count)
 
         for(i=0 ;i<childCount; i++) {
             if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
+#if defined(DRG)
+                /* DRG 0940: iOS 27 reads a queue header before every record, children included. */
+                length += child->getLength(count);
+#else
                 length += child->getLength(count) - sizeof(IOHIDSystemQueueElement);
+#endif
             }
         }
     }
@@ -1819,8 +1824,51 @@ IOByteCount IOHIDEvent::readBytes(void * bytes, IOByteCount withLength)
     //bytes += sizeof(IOHIDSystemQueueElement);
     withLength -= sizeof(IOHIDSystemQueueElement);
 
+#if defined(DRG)
+    return drgAppendQueueBytes((UInt8 *)queueElement->payload, withLength, queueElement);
+#else
     return appendBytes((UInt8 *)queueElement->payload, withLength);
+#endif
 }
+
+#if defined(DRG)
+//==============================================================================
+// IOHIDEvent::drgAppendQueueBytes
+// DRG 0940: iOS 27 IOHIDEventQueueDequeueCopy -> __IOHIDEventCreateWithBytesHelper(mode 0) expects
+// [header][record] for EVERY event of the entry; with one header it keeps the parent and drops all children.
+// Each child gets a copy of the top-level header (same timestamp, sender, options; attributeLength 0).
+//==============================================================================
+IOByteCount IOHIDEvent::drgAppendQueueBytes(UInt8 * bytes, IOByteCount withLength, const void * header)
+{
+    IOByteCount size = drg_hid_wire_size(_data);
+
+    if ( size > withLength )
+        return 0;
+
+    drg_hid_wire_write(_data, bytes);
+
+    if ( _children )
+    {
+        UInt32          i, childCount;
+        IOHIDEvent *    child;
+
+        childCount = _children->getCount();
+
+        for(i=0 ;i<childCount; i++) {
+            if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
+                if ( withLength - size < sizeof(IOHIDSystemQueueElement) )
+                    break;
+                bcopy(header, bytes + size, sizeof(IOHIDSystemQueueElement));
+                ((IOHIDSystemQueueElement *)(bytes + size))->attributeLength = 0;
+                size += sizeof(IOHIDSystemQueueElement);
+                size += child->drgAppendQueueBytes(bytes + size, withLength - size, header);
+            }
+        }
+    }
+
+    return size;
+}
+#endif /* DRG */
 
 OSData *IOHIDEvent::createBytes()
 {
