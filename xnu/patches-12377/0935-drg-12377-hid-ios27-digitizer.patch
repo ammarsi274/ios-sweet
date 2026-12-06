@@ -1,0 +1,167 @@
+xnu-12377 port: NEW: 0935: DRG HID sends digitizer (touch) events in the iOS 27 wire format (0xa0 bytes, doubles).
+
+Proven (iOS 27 boot #18 + IOKit.framework disassembly, dsc27r, 2026-12-05):
+- Boot #18: backboardd "Failed to create event at index=0 , eventDataSize: 104 < minimum size: 160 for type: 11"
+  x301; no touch. Type 11 = digitizer; our kernel IOHIDEvent (open-source IOHIDFamily) serialises the legacy
+  IOHIDDigitizerEventData (0x68 bytes, IOFixed).
+- IOHIDEventQueueDequeueCopy (0x18f579fa4) -> _IOHIDEventCreateWithBytesInternal (w3 = 0: strict) ->
+  __IOHIDEventCreateWithBytesHelper: per-type minimum size table, type 11 = 0xa0; the legacy conversion there
+  is only taken with w3 != 0.
+- __IOHIDEventPopulateDigitizerLegacyData (0x18f5b83cc) converts iOS 27 -> legacy, giving the iOS 27 layout:
+  0 size, 4 type, 8 options (same bits), 0xc depth + reserved, 0x10/0x18/0x20 position x/y/z (double),
+  0x28 transducerIndex, 0x2c transducerType, 0x30 identity, 0x34 eventMask, 0x38 childEventMask, 0x3c buttonMask,
+  0x40 pressure, 0x48 auxPressure, 0x50 twist (double), 0x58 orientationType, 0x60..0x88 the six orientation
+  values (double), 0x90 generationCount, 0x94 willUpdateMask, 0x98 didUpdateMask; size 0xa0.
+  (IOFixed -> double: value / 65536; the converter maps NaN to 0x80000000.)
+Fix: getLength / appendBytes / createBytes write digitizer records in that layout (integer-only IOFixed -> IEEE
+double, no FP in the kernel); every other event type is written unchanged (keyboard events already worked).
+
+diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.cpp b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+index 6e1926db0f3f58dc314e34e2518cc83506009f2b..007b75bb0962adf75a6c7e8052c7694b9fac6da2 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+@@ -1534,6 +1534,76 @@ void IOHIDEvent::setDoubleValue( IOHIDEventField         key,
+     SET_EVENT_VALUE(this, key, value, options, Double);
+ }
+ 
++
++#include <pexpert/arm64/board_config.h>       /* DRG */
++#if defined(DRG)
++/*
++ * Patch 0935: iOS 27 IOKit (IOHIDEventQueueDequeueCopy -> __IOHIDEventCreateWithBytesHelper, strict) wants a
++ * 0xa0-byte digitizer record with doubles where the legacy one (0x68) has IOFixed; layout from iOS 27
++ * __IOHIDEventPopulateDigitizerLegacyData. Other event types are unchanged.
++ */
++#define DRG_HID_DIGITIZER_WIRE_SIZE     0xa0
++
++static uint64_t
++drg_hid_fixed_to_double(int32_t v)
++{
++	if (v == 0) {
++		return 0;
++	}
++	uint64_t sign = 0;
++	uint64_t m = (uint32_t)v;
++	if (v < 0) {
++		sign = 1ULL << 63;
++		m = (uint64_t)(-(int64_t)v);
++	}
++	int p = 63 - __builtin_clzll(m);                        /* highest set bit, 0..31 */
++	uint64_t exp = (uint64_t)(p - 16 + 1023);               /* value = m / 2^16 */
++	uint64_t mant = (m << (52 - p)) & ((1ULL << 52) - 1);   /* exact: m has <= 32 significant bits */
++	return sign | (exp << 52) | mant;
++}
++
++static IOByteCount
++drg_hid_wire_size(const IOHIDEventData *d)
++{
++	if (d->type == kIOHIDEventTypeDigitizer && d->size == sizeof(IOHIDDigitizerEventData)) {
++		return DRG_HID_DIGITIZER_WIRE_SIZE;
++	}
++	return d->size;
++}
++
++/* Write d at out in the iOS 27 wire format; returns the bytes written (drg_hid_wire_size(d)). */
++static IOByteCount
++drg_hid_wire_write(const IOHIDEventData *d, UInt8 *out)
++{
++	IOByteCount n = drg_hid_wire_size(d);
++	if (n != DRG_HID_DIGITIZER_WIRE_SIZE) {
++		bcopy(d, out, n);
++		return n;
++	}
++	const UInt8 *l = (const UInt8 *)d;
++	bzero(out, n);
++	uint32_t u = (uint32_t)n;
++	bcopy(&u, out + 0x0, 4);
++	bcopy(l + 0x04, out + 0x04, 12);                        /* type, options, depth + reserved */
++	static const struct { uint8_t from, to; } fx[] = {
++		{ 0x10, 0x10 }, { 0x14, 0x18 }, { 0x18, 0x20 },     /* position x, y, z */
++		{ 0x34, 0x40 }, { 0x38, 0x48 }, { 0x3c, 0x50 },     /* pressure, auxPressure, twist */
++		{ 0x44, 0x60 }, { 0x48, 0x68 }, { 0x4c, 0x70 },     /* orientation[0..5] */
++		{ 0x50, 0x78 }, { 0x54, 0x80 }, { 0x58, 0x88 },
++	};
++	for (unsigned i = 0; i < sizeof(fx) / sizeof(fx[0]); i++) {
++		int32_t v;
++		bcopy(l + fx[i].from, &v, 4);
++		uint64_t dbl = drg_hid_fixed_to_double(v);
++		bcopy(&dbl, out + fx[i].to, 8);
++	}
++	bcopy(l + 0x1c, out + 0x28, 24);                        /* transducer index/type, identity, masks */
++	bcopy(l + 0x40, out + 0x58, 4);                         /* orientationType */
++	bcopy(l + 0x5c, out + 0x90, 12);                        /* generationCount, will/didUpdateMask */
++	return n;
++}
++#endif /* DRG */
++
+ //==============================================================================
+ // IOHIDEvent::getLength
+ //==============================================================================
+@@ -1548,7 +1618,11 @@ size_t IOHIDEvent::getLength()
+ //==============================================================================
+ IOByteCount IOHIDEvent::getLength(UInt32 * count)
+ {
++#if defined(DRG)
++    IOByteCount length = drg_hid_wire_size(_data);
++#else
+     IOByteCount length = _data->size;
++#endif
+ 
+     length += sizeof(IOHIDSystemQueueElement);
+ 
+@@ -1579,12 +1653,20 @@ IOByteCount IOHIDEvent::appendBytes(UInt8 * bytes, IOByteCount withLength)
+ {
+     IOByteCount size = 0;
+ 
++#if defined(DRG)
++    size = drg_hid_wire_size(_data);
++#else
+     size = _data->size;
++#endif
+ 
+     if ( size > withLength )
+         return 0;
+ 
++#if defined(DRG)
++    drg_hid_wire_write(_data, bytes);
++#else
+     bcopy(_data, bytes, size);
++#endif
+ 
+     if ( _children )
+     {
+@@ -1755,7 +1837,19 @@ OSData *IOHIDEvent::createBytes()
+     queueElement.attributeLength   = 0;
+     
+     result->appendBytes(&queueElement, sizeof(queueElement));
++#if defined(DRG)
++    {
++        UInt8 wire[DRG_HID_DIGITIZER_WIRE_SIZE];
++        if (drg_hid_wire_size(_data) == DRG_HID_DIGITIZER_WIRE_SIZE) {
++            drg_hid_wire_write(_data, wire);
++            result->appendBytes(wire, DRG_HID_DIGITIZER_WIRE_SIZE);
++        } else {
++            result->appendBytes(_data, _data->size);
++        }
++    }
++#else
+     result->appendBytes(_data, _data->size);
++#endif
+     
+     require_quiet(_children, exit);
+     
+@@ -1765,6 +1859,14 @@ OSData *IOHIDEvent::createBytes()
+             continue;
+         }
+         
++#if defined(DRG)
++        if (drg_hid_wire_size(child->_data) == DRG_HID_DIGITIZER_WIRE_SIZE) {
++            UInt8 wire[DRG_HID_DIGITIZER_WIRE_SIZE];
++            drg_hid_wire_write(child->_data, wire);
++            result->appendBytes(wire, DRG_HID_DIGITIZER_WIRE_SIZE);
++            continue;
++        }
++#endif
+         result->appendBytes(child->_data, child->_data->size);
+     }
+     
