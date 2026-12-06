@@ -1,0 +1,52 @@
+xnu-12377 port: NEW: 0939: DRG HFS accepts APFSIOC_MARK_PURGEABLE as a no-op (iOS 27 PosterBoard cannot build any poster store without it).
+
+Proven (boot #20 unified log + PosterBoardFoundation disassembly, dsc27r, 2026-12-06):
+- Boot #20 (0938 kernel): PosterBoard migrates to data store v61, then for every poster
+  "Error marking '<dir>' as purgable: 0 - -1" -> _accessQueue_correctPermissionsForInternalDirectories fails ->
+  +[PBFPosterModelStoreCoordinator createNewStoreCoordinatorWithPath:error:] error
+  {Domain=com.apple.PosterBoard.generalErrorDomain Code=0 errno=-1} -> _accessLock_createModelStoreCoordinator fails:
+  no poster (wallpaper) model store is ever created.
+- -[NSURL(PBFUtilities) pbf_setPurgable:error:] (0x2233f5294): fd = open(path, O_RDONLY);
+  ffsctl(fd, 0xc0084a44 = _IOWR('J', 68, uint64_t) = APFSIOC_MARK_PURGEABLE, &flags(0x18205 or 0), 0);
+  ret != 0 -> logs the string above and returns NO with exactly that NSError (errno key = ret = -1).
+- Kernel: ffsctl -> fsctl_internal -> VNOP_IOCTL -> hfs_vnop_ioctl, whose switch has no 'J' 68 case -> ENOTTY (25).
+  Same ENOTTY in boot #20 from PosterFoundation ("pf: failed to mark subdirectory ... Code=25"), mobileassetd (x83),
+  osanalyticshelper, PerfPowerServices, managedassetsd, Shortcuts.
+- 0xc0084a44 is the only purgeable-mark code in the iOS 27 dyld cache (91 movz/movk sites).
+Fix: hfs_vnop_ioctl returns 0 for APFSIOC_MARK_PURGEABLE. HFS has no purgeable files, so the mark is a no-op
+(the files are simply never purged by cache-delete).
+
+diff --git a/bsd/drg_hfs/core/hfs_fsctl.h b/bsd/drg_hfs/core/hfs_fsctl.h
+index ba11524292bec4f284556e20bf7e5e7376af5c9b..ffdd80094e18ac9babb3c5cd043ebefd32d98f11 100644
+--- a/bsd/drg_hfs/core/hfs_fsctl.h
++++ b/bsd/drg_hfs/core/hfs_fsctl.h
+@@ -385,6 +385,11 @@ enum {
+ #define APFSIOC_GET_NEAR_LOW_DISK _IOR('J', 18, u_int32_t)
+ #endif /* APFSIOC_GET_NEAR_LOW_DISK */
+ 
++/* DRG 0939: APFS purgeable mark (iOS 27 userland calls it on every volume). */
++#ifndef APFSIOC_MARK_PURGEABLE
++#define APFSIOC_MARK_PURGEABLE _IOWR('J', 68, u_int64_t)
++#endif /* APFSIOC_MARK_PURGEABLE */
++
+ #endif /* __APPLE_API_UNSTABLE */
+ 
+ #endif /* ! _HFS_FSCTL_H_ */
+diff --git a/bsd/drg_hfs/core/hfs_readwrite.c b/bsd/drg_hfs/core/hfs_readwrite.c
+index 6495a855adaa4055dae2fd941cb2e7b35e5aa551..dc752015e0d6ff52ad22da157c400b0a132c220a 100644
+--- a/bsd/drg_hfs/core/hfs_readwrite.c
++++ b/bsd/drg_hfs/core/hfs_readwrite.c
+@@ -3149,6 +3149,13 @@ fail_change_next_allocation:
+ 	case FSIOC_CAS_BSDFLAGS:
+ 		return hfs_cas_bsdflags(hfsmp, vp, ap);
+ 
++	case APFSIOC_MARK_PURGEABLE:
++		/*
++		 * DRG 0939: HFS has no purgeable files. iOS 27 PosterBoard fails to create any poster store when
++		 * this returns ENOTTY, so accept the mark as a no-op (the file is just never purged).
++		 */
++		return 0;
++
+ 	default:
+ 		return (ENOTTY);
+ 	}
