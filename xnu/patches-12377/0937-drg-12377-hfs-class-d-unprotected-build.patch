@@ -1,0 +1,52 @@
+xnu-12377 port: NEW: 0937: DRG HFS reports data-protection class D (None) in the build CI actually makes (CONFIG_PROTECT off).
+
+Proven (boot #19 + run14/run15 kernels + local CI-flag compiles, 2026-12-05):
+- Boot #19 (0936 kernel): PosterBoard still "Failed to migrate to Version 61 from 59" x6; the on-disk store is
+  still only 59/{Extensions,GalleryCache}, all dirs 0777 mobile:mobile (so NSURLIsReadableKey passes).
+- For version 59 __PBFDetermineDataStoreViabilityForVersionWithinBaseURL (0x2233c23bc) checks only the three
+  dirs (no SQLite file: cmp #0x3b -> [sp+0x14] = 0) against {NSURLIsReadableKey: YES,
+  NSURLFileProtectionKey: NSURLFileProtectionNone}.
+- CoreServicesInternal asks getattrlist for corePropertyAttrListTable commonattr 0x501f9e0d | RETURNED_ATTRS
+  (bit 30 = ATTR_CMN_DATA_PROTECT_FLAGS) and reads it only if it comes back in the returned set
+  (parseAttributeBuffer 0x197e59a6c), else 0 -> nil.
+- 0936 changed only #if CONFIG_PROTECT code. drg_hfs_compat.h #undefs CONFIG_PROTECT and kext-config.h sets it
+  only for TARGET_OS_IPHONE; CI stages the macOS TargetConditionals.h, so it stays off: hfs_vnop_getattr is
+  byte-identical in run14 and run15 kernels, and a local CI-flag compile of hfs_vnops.c with and without 0936
+  gives the same hfs_vnop_getattr. va_dataprotect_class is never supported -> getattrlist omits it -> nil.
+Fix: in the !CONFIG_PROTECT branch (the one DRG builds) return class D (4) for va_dataprotect_class in
+hfs_vnop_getattr and in the readdirattr / getattrlistbulk path. DRG HFS has no content protection at all,
+so class D (no protection) is the truthful value.
+
+diff --git a/bsd/drg_hfs/core/hfs_attrlist.c b/bsd/drg_hfs/core/hfs_attrlist.c
+index 477a9d64d6b5db0612424cac2b38cba783c7eb70..f113b76eabd4aa40ceff6ad452a5059ed96b049b 100644
+--- a/bsd/drg_hfs/core/hfs_attrlist.c
++++ b/bsd/drg_hfs/core/hfs_attrlist.c
+@@ -480,6 +480,11 @@ hfs_readdirattr_internal(struct vnode *dvp, struct attrlist *alist,
+ 					    PROTECTION_CLASS_D);
+ 				}
+ 			}
++#else
++			/* DRG 0937: no content protection in this build = class D (NSURLFileProtectionNone). */
++			if (alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) {
++				VATTR_RETURN(vap, va_dataprotect_class, 4);
++			}
+ #endif
+ 			error = vfs_attr_pack(vp, uio, alist, options, vap,
+ 			    NULL, ctx);
+diff --git a/bsd/drg_hfs/core/hfs_vnops.c b/bsd/drg_hfs/core/hfs_vnops.c
+index add50aff85257a3c1e70005a1f53c5a16eee34fc..44f0572a4663b9f1024c4a7fee6604a311c10f1c 100644
+--- a/bsd/drg_hfs/core/hfs_vnops.c
++++ b/bsd/drg_hfs/core/hfs_vnops.c
+@@ -1156,6 +1156,12 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
+     		    (cp_fs_protected(VTOVFS(vp)) ? 0 : PROTECTION_CLASS_D);
+     		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+     	} 	
++#else
++	/* DRG 0937: no content protection in this build = class D (PROTECTION_CLASS_D, iOS NSURLFileProtectionNone). */
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		vap->va_dataprotect_class = 4;
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++	}
+ #endif
+ 	if (VATTR_IS_ACTIVE(vap, va_write_gencount)) {
+ 		if (ubc_is_mapped_writable(vp)) {
