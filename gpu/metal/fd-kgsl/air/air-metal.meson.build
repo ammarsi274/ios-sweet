@@ -1,0 +1,47 @@
+# Nokia DRG (Metal route C, phase 3): the AIR Metal library of OneiOS/Jesvi-iOS (MIT; air_metal.c, contract
+# src/compiler/air/air_metal.h) and its test, in the shape of OneiOS's 5002 target, with freedreno on KGSL
+# (fdk_air_screen.c) in place of radeonsi. Copied to src/gallium/targets/air-metal by fdk-air-integrate.py.
+#   -Dfdk-air-screen=freedreno   rwa_device_open opens the Adreno 512 (FDK_AIR_FREEDRENO)
+#   -Dfdk-air-screen=none        only RWA_SOFTWARE=1 softpipe (the host test)
+
+air_metal_c_args = []
+air_metal_sources = files('../../../compiler/air/air_metal.c')
+air_metal_incs = [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_winsys_sw, inc_gallium_winsys,
+                  inc_gallium_drivers]
+air_metal_deps = [dep_m, dep_thread, idep_air, idep_nir, idep_mesautil, idep_xmlconfig, driver_softpipe]
+air_metal_link_with = [libgallium, libgalliumvl_stub, libws_null]
+if get_option('fdk-air-screen') == 'freedreno'
+  if not with_gallium_freedreno
+    error('fdk-air-screen=freedreno needs freedreno in -Dgallium-drivers')
+  endif
+  air_metal_c_args += '-DFDK_AIR_FREEDRENO=1'
+  # fdk_renderonly_stub.c (phase 1, put in drivers/freedreno by fdk-integrate.py): freedreno_resource.c
+  # references renderonly, which this build has no winsys for; only a renderonly screen reaches it, ours is NULL
+  air_metal_sources += files('../../../compiler/air/fdk_air_screen.c',
+                             '../../drivers/freedreno/fdk_renderonly_stub.c')
+  air_metal_incs += [include_directories('../../drivers/freedreno'), inc_freedreno]
+  air_metal_deps += [driver_freedreno]
+endif
+
+# static: linked into the test here (and into the iOS bundle later), so the Linux test is one static file for TWRP
+libair_metal = static_library(
+  'fdkair',
+  air_metal_sources,
+  c_args : air_metal_c_args,
+  include_directories : air_metal_incs,
+  dependencies : air_metal_deps,
+  build_by_default : false,
+  install : false,
+)
+
+# air_metal_test: OneiOS's test, given the frontend's include directory only (a call air_metal.h does not provide
+# is a test that cannot be written)
+air_metal_test = executable(
+  'air_metal_test',
+  files('../../../compiler/air/air_metal_test.c'),
+  include_directories : include_directories('../../../compiler/air'),
+  link_with : [libair_metal] + air_metal_link_with,
+  dependencies : air_metal_deps,
+  build_by_default : false,
+  install : false,
+)

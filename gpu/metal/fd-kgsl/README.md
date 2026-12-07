@@ -39,5 +39,25 @@ iOS build (phase 2, `ios/`; WSL, no SDK). Steps:
 The scripts use the working paths `/mnt/f/Nokia-HackiOs/scratch/...` and `/root/...`. Details are in
 drg/GPU-METAL-ROUTES.md, "Phase 2 build".
 
+Metal layer (phase 3, `air/`). OneiOS's `userland/metal-amd/air` (MIT, from Jesvi-iOS) has three parts: an AIR
+bitcode→NIR frontend, `air_metal.c` (Metal on Gallium) and its test. Here its radeonsi screen is replaced by
+freedreno on KGSL:
+- `fdk_air_screen.c/.h`: `fdk_air_screen_create()` opens `/dev/kgsl-3d0` (`FDK_KGSL_PATH`), or `kgsl_open()` on iOS,
+  then builds the screen the way `fdkgsl_test` does.
+- `fdk-air-integrate.py` copies the layer into Mesa and adds the options `-Dfdk-air` and `-Dfdk-air-screen=none|freedreno`
+  (both off by default). It also adds the `FDK_AIR_FREEDRENO` branch to `rwa_device_open` and ports two changes
+  from OneiOS's Mesa cecc0e9 to 5c23a0ad:
+  - `nir_split_var_copies` is removed. `nir_copy_deref` splits copies as it builds them, and `nir_validate`
+    allows only vector/scalar copies.
+  - The `.mode` init on `nir_parameter` is dropped. The type is now `nir_parameter_mode`, the old value already
+    truncated to 0, and vtn leaves it at 0 too.
+- `air-metal.meson.build` is the target: a static `fdkair` library plus `air_metal_test`.
+- Host proof (x86_64, softpipe): `bash air/air-host-build.sh && bash air/air-host-check.sh`. It runs OneiOS's
+  seven host checks (one has two parts), with the same commands and expected strings; their script is not run.
+  2026-12-07: 8/8 PASS (frontend, compute ×2, render, argbufs ×2 with draw-argbuf "0 of 20 checks failed", surface, no-gpu).
+- aarch64 TWRP build: `bash air/air-a64-build.sh` (freedreno and softpipe, `-Dfdk-air-screen=freedreno`). It links
+  phase 1's `fdk_renderonly_stub.c`. Built 2026-12-07 (static, 10.2 MB stripped). Run it with `bash air/air-twrp.sh`
+  in TWRP; it has not been run on the phone yet.
+
 Build (WSL): `bash fdk-build.sh configure && bash fdk-build.sh build src/gallium/drivers/freedreno/fdkgsl_test`
 after `python3 -I fdk-integrate.py /root/ext/mesa <this dir>`.
