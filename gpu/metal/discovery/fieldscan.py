@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fieldscan.py CACHE_DIR SYMS.pkl IMAGE OFFSET [w]: str/ldr [Xn, #OFFSET] (unsigned-offset form; 64-bit, or 32-bit with w) in IMAGE;
+"""fieldscan.py CACHE_DIR SYMS.pkl IMAGE OFFSET [x|w|h|b]: str/ldr [Xn, #OFFSET] (unsigned-offset form; size x=64 w=32 h=16 b=8 bits) in IMAGE;
 prints kind, site and the symbol it is in. Finds who writes and reads one C++ object field."""
 import glob, os, struct, sys, pickle, bisect
 d, pk, img, off = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4], 0)
@@ -21,9 +21,10 @@ sy = D['syms']; sk = [x[0] for x in sy]
 def name(v):
     j = bisect.bisect_right(sk, v) - 1
     return f'{sy[j][1]}+{v - sy[j][0]:#x}' if j >= 0 else hex(v)
-W = len(sys.argv) > 5 and sys.argv[5] == 'w'; sz = 4 if W else 8
+K = sys.argv[5] if len(sys.argv) > 5 else 'x'
+ST, LD, R, sz = {'x': (0xf9000000, 0xf9400000, 'x', 8), 'w': (0xb9000000, 0xb9400000, 'w', 4),
+                 'h': (0x79000000, 0x79400000, 'h', 2), 'b': (0x39000000, 0x39400000, 'b', 1)}[K]
 assert off % sz == 0; imm = off // sz
-ST, LD, R = (0xb9000000, 0xb9400000, 'w') if W else (0xf9000000, 0xf9400000, 'x')
 CH = 0x400000; a = st
 while a < en:
     b = rd(a, min(CH, en - a))

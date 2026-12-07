@@ -119,10 +119,35 @@ device answers NO to tile shaders, and CA stores that as bit 17 (0x20000) of `+0
   `new_metal_context` clearing it before storing the answer.
 - The 11 64-bit loads of `+0xe28` are in CAProcessMonitor and CAFlipBook code, not MetalContext.
 
-So the tile paths are not gated by this answer. `tile_downsample_surface` (0x1844360dc) gates on its own flags
-instead: the surface's `+0x65` bit 6, and bit 3 of `+0x64` on the current destination (`ctx+0x2d8`). Still open
-for phase 6: what sets those flags, and whether the plug-in's refusal of `setTileBytes:` and
-`dispatchThreadsPerTile:` can be reached.
+So the tile paths are not gated by this answer. They gate on surface flags, which come from the caller, not from the
+GPU's answers:
+- **Flags:** `create_surface_with_properties` (0x1843e9d54) sets a surface's flag word `+0x64` to the requested
+  features AND a fixed mask. The mask is 0x06bfdedf, or 0x04bfdedf without Apple7. Bit 13 is replaced by the
+  memoryless setting.
+- **The tile bits are always allowed:** bit 14 (`+0x65` bit 6, the downsample gate) and bit 3 pass the mask
+  whatever the GPU answered.
+
+**`tile_downsample_surface` (0x1844360dc) is safe on our device:**
+- It needs an open render encoder, then those two flags. Then it calls `get_tile_pipeline`.
+- Next it asks the encoder for `tileWidth` × `tileHeight`. When that is 0 it returns false (0x1844361f4), and
+  `create_blur_surface_internal` downsamples the ordinary way.
+- The plug-in answers `tileWidth` and `tileHeight` with 0 (`redwoodmetal.m` 8506).
+
+**`get_tile_pipeline` (0x184436334) cannot crash:**
+- It calls `newRenderPipelineStateWithTileDescriptor:options:reflection:error:`. The plug-in does not define it.
+- Metal's base `_MTLDevice` version (0x1a5c3c580) returns nil with an NSError and does not throw.
+- CA checks for nil (0x184436530).
+
+**`tile_simd_blur_surface` (0x1844bd064) has no tile-size check:**
+- It passes the pipeline, which can be nil, to `setRenderPipelineState:`, then calls `setTileTexture:`,
+  `setTileBytes:` and the tile dispatch.
+- On the plug-in that means a nil pipeline is stored and every tile binding and dispatch is dropped, with one
+  warning (`redwoodNoTileShading`). That is not a crash, but the blur pass would not run, so the blur would look
+  wrong.
+- **Not reached by any direct call:** its only caller, `BlurState::tile_simd_blur` (0x1844bcef4), has no `bl`/`b`
+  caller and no `adrp`+`add` reference in QuartzCore's first 5 MB. Whether it is reached indirectly is open.
+- **If it is reached:** the plug-in could answer the tile pass in software, or make CA's blur take the compute path.
+  Neither is designed yet. A `CA_*` switch that turns the path off has not been found.
 
 **Memoryless is on.** CA turns memoryless attachments on when the device says YES, unless the environment has
 `CA_ENABLE_MEMORYLESS=0` (0x18447b434). The plug-in ignores the storage mode and gives every texture real memory,
