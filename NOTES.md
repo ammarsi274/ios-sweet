@@ -4,7 +4,7 @@
 - **2026-12-07 (latest):** Metal phase 3: the AIR Metal layer (OneiOS/Jesvi-iOS, MIT) runs on our Mesa with a
   freedreno KGSL screen (`gpu/metal/fd-kgsl/air/`). Host checks pass 8/8 on softpipe. The aarch64 `air_metal_test`
   PASSES on the real Adreno 512 in TWRP (`air/air-twrp.sh`). On "FD512": compute, render, and argument buffers
-  0/20 failed. One fix: freedreno a5xx drops buffer_offset when a constbuf has a user_buffer. It is also built for iOS: `/root/fdk/ios-out/air_metal_test` (`air/air-ios-build.sh`; links only against iOS 27 exports; not run, needs booted iOS). Next: phase 4, the accelerator a Metal app looks up on iOS 27. Details: drg/GPU-METAL-ROUTES.md "Phase 3".
+  0/20 failed. One fix: freedreno a5xx drops buffer_offset when a constbuf has a user_buffer. It is also built for iOS: `/root/fdk/ios-out/air_metal_test` (`air/air-ios-build.sh`; links only against iOS 27 exports; not run, needs booted iOS). Phase 4 is read and designed (`gpu/metal/discovery/README.md`): Metal needs an `IOAcceleratorES` service with `MetalPluginName`/`MetalPluginClassName` and a bundle in /System/Library/Extensions; our kernel has none yet (built in phase 6). Next: phase 5, what CoreAnimation and PosterBoard need. Details: drg/GPU-METAL-ROUTES.md "Phase 3".
 - **2026-12-07:** Metal phase 2 built, not run. Mesa freedreno + the KGSL backend + drgles kgsl_ios.c are
   linked into an iOS arm64 Mach-O, `/root/fdk/ios-out/fdkgsl_test`. It links only against names the phone's iOS 27
   dyld cache exports, and the format, signature and ARMv8.0 checks pass. It needs booted iOS, so it runs at the next
