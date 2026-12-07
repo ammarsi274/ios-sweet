@@ -144,10 +144,30 @@ GPU's answers:
 - On the plug-in that means a nil pipeline is stored and every tile binding and dispatch is dropped, with one
   warning (`redwoodNoTileShading`). That is not a crash, but the blur pass would not run, so the blur would look
   wrong.
-- **Not reached by any direct call:** its only caller, `BlurState::tile_simd_blur` (0x1844bcef4), has no `bl`/`b`
-  caller and no `adrp`+`add` reference in QuartzCore's first 5 MB. Whether it is reached indirectly is open.
-- **If it is reached:** the plug-in could answer the tile pass in software, or make CA's blur take the compute path.
-  Neither is designed yet. A `CA_*` switch that turns the path off has not been found.
+- **It is reached, through a vtable** (`ptrscan.py`, `vcalls.py`, `slotsym.py`):
+  - `BlurState::tile_simd_blur` is slot 11 (vptr offset 0x48) of `BlurState`'s vtable. `BlurStateCompute` puts
+    its compute-pass version in the same slot.
+  - `create_blur_surface_internal` calls slot 11 twice in its SIMD blur loop (0x1843e02ec and 0x1843e031c),
+    once horizontally and once vertically.
+- **The class:** `create_blur_surface_internal` gives the new blur state `BlurStateCompute`'s vtable
+  (0x1843deec4) only when all three hold:
+  - `MetalContext::get(43)` is true; that is `+0xe2c` bit 22, a SIMD-group answer;
+  - `MetalContext::get(41)` is true; that is `+0xe2c` bit 3, `supportsFamily(Apple4)`;
+  - the global byte at 0x1edeca6d9 is clear.
+
+  On profile 1 both answers are NO, so the state stays a plain `BlurState`, and slot 11 is the tile blur.
+- **When the loop runs:** the SIMD loop runs when `w28` is 0. That happens when the blur parameters have flag bit 3
+  set (`[x19+0x58]`), or when the source surface's flags have bits 0x30 set (0x1843deba0). Otherwise CA sets `w28`
+  to 1 (0x1843ded78) and takes a path that skips the loop.
+- **So, on our device:** a blur with either of those conditions runs a tile pass that the plug-in drops. That blur
+  would look wrong, with no crash. Which lock-screen blurs meet the conditions is not known.
+- **Options, none chosen:**
+  1. The plug-in claims Apple4 and SIMD-group so CA picks compute blur, while still answering
+     `supportsTileShaders` NO itself. But Apple4 also turns on CA's Apple4 pipelines, and the compute blur needs
+     SIMD-group operations in our AIR→NIR layer on the a5xx, which is not tested.
+  2. The plug-in runs the dropped tile pass as an ordinary render pass, which needs knowledge of CA's tile blur
+     function.
+  3. Accept the wrong-looking blur for the first boot and look at it on screen.
 
 **Memoryless is on.** CA turns memoryless attachments on when the device says YES, unless the environment has
 `CA_ENABLE_MEMORYLESS=0` (0x18447b434). The plug-in ignores the storage mode and gives every texture real memory,
