@@ -113,8 +113,16 @@ fall through, so a higher profile adds families:
 **Tile shading.** `tile_simd_blur_surface`, `tile_downsample_surface` and the tile luma paths are virtual. The base
 `CA::OGL::Context` versions return 0 (0x184560a34), and `MetalContext` overrides them. `load_pipeline` and
 `load_pipeline_state` check each pipeline's family against the same `supportsFamily:` before building it. Proven: the
-device answers NO to tile shaders, and CA stores that as bit 17 (0x20000) of `+0xe2c`. Not yet proven: that every
-tile path tests that bit, or a family, before it runs. 56 places read `+0xe2c` (`fieldscan.py ... 0xe2c w`).
+device answers NO to tile shaders, and CA stores that as bit 17 (0x20000) of `+0xe2c`. Nothing reads bit 17 back:
+- 56 places load `+0xe2c` (`fieldscan.py ... 0xe2c w`), and `bitwin.py` reads the next 12 instructions of each.
+- They test bits 0, 1, 2, 4, 6, 7, 8, 19 and 20. Bit 17 appears only in `and #0xfffdffff`, which is
+  `new_metal_context` clearing it before storing the answer.
+- The 11 64-bit loads of `+0xe28` are in CAProcessMonitor and CAFlipBook code, not MetalContext.
+
+So the tile paths are not gated by this answer. `tile_downsample_surface` (0x1844360dc) gates on its own flags
+instead: the surface's `+0x65` bit 6, and bit 3 of `+0x64` on the current destination (`ctx+0x2d8`). Still open
+for phase 6: what sets those flags, and whether the plug-in's refusal of `setTileBytes:` and
+`dispatchThreadsPerTile:` can be reached.
 
 **Memoryless is on.** CA turns memoryless attachments on when the device says YES, unless the environment has
 `CA_ENABLE_MEMORYLESS=0` (0x18447b434). The plug-in ignores the storage mode and gives every texture real memory,
