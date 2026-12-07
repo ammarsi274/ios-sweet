@@ -169,6 +169,10 @@ GPU's answers:
      function.
   3. Accept the wrong-looking blur for the first boot and look at it on screen.
 
+  **Chosen (2026-12-07, user):** option 3. The first boot keeps profile 1 and the plug-in as it is. On screen, look for
+  wrong blurs, and in the log look for the `redwoodNoTileShading` warning. It is printed once, so it shows whether the
+  tile blur ran at all.
+
 **Memoryless is on.** CA turns memoryless attachments on when the device says YES, unless the environment has
 `CA_ENABLE_MEMORYLESS=0` (0x18447b434). The plug-in ignores the storage mode and gives every texture real memory,
 which reports Shared. This works, at a cost in memory. `CA_ENABLE_MEMORYLESS=0` in backboardd's environment is the
