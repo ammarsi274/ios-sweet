@@ -2,8 +2,8 @@
 # Phase 6 (route C): build the DrgMetal plug-in executable on a macOS runner (Xcode 26.5, iPhoneOS SDK), from
 # gpu/metal/plugin/src (made by drgmetal-adapt.py). Run by .github/workflows/xnu.yml's drgmetal job.
 # usage: bash build-drgmetal-ci.sh OUTDIR
-# Output: OUTDIR/DrgMetal (plain arm64, ad-hoc signed, chained fixups), DrgMetal.o, logs. Not done here (WSL, after
-# the run): check-armv80.sh, macho-tag-arm64e.py, ios27-imports.py against the phone's iOS 27 cache.
+# Output: OUTDIR/DrgMetal (plain arm64, unsigned, chained fixups), DrgMetal.o, logs. Not done here (WSL, after
+# the run): check-armv80.sh, macho-adhoc-sign.py, macho-tag-arm64e.py, ios27-imports.py against the phone's iOS 27 cache.
 set -euxo pipefail
 OUT=$1
 S=$(cd "$(dirname "$0")/src" && pwd)
@@ -45,7 +45,9 @@ otool -hv "$OUT/DrgMetal" | tee "$OUT/facts.txt"
 otool -L "$OUT/DrgMetal" | tee -a "$OUT/facts.txt"
 otool -l "$OUT/DrgMetal" | grep -E -A4 'LC_BUILD_VERSION|LC_DYLD_CHAINED_FIXUPS|LC_DYLD_INFO|LC_CODE_SIGNATURE|__mod_term' \
   | tee -a "$OUT/facts.txt"
-codesign -dvvv "$OUT/DrgMetal" 2>&1 | tee -a "$OUT/facts.txt"
+# Apple's ld signs ad-hoc by default only for macOS arm64: for this iOS target DrgMetal comes out unsigned (run
+# 47819144755). It is signed in WSL by macho-adhoc-sign.py (ld64.lld's exact format, proven byte for byte).
+{ codesign -dvvv "$OUT/DrgMetal" 2>&1 || echo "unsigned: sign with macho-adhoc-sign.py"; } | tee -a "$OUT/facts.txt"
 nm -m -u "$OUT/DrgMetal" > "$OUT/imports.txt"
 wc -l "$OUT/imports.txt"
 otool -hv "$OUT/DrgMetal" | grep -q 'ARM64 *ALL' || { echo "::error::DrgMetal is not plain arm64"; exit 1; }
