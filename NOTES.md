@@ -1,7 +1,12 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
-- **2026-12-06 (latest):** boot #25 reached the lock screen and Home Screen (Liquid Glass off, Setup skipped by
+- **2026-12-07 (latest):** Metal phase 2 built, not run. Mesa freedreno + the KGSL backend + drgles kgsl_ios.c are
+  linked into an iOS arm64 Mach-O, `/root/fdk/ios-out/fdkgsl_test`. It links only against names the phone's iOS 27
+  dyld cache exports, and the format, signature and ARMv8.0 checks pass. It needs booted iOS, so it runs at the next
+  boot. Rebuild: `gpu/metal/fd-kgsl/ios/` (header sysroot from Apple open-source releases, out of git; details in
+  drg/GPU-METAL-ROUTES.md "Phase 2 build"). Next: phase 3, the AIR Metal layer.
+- **2026-12-06:** boot #25 reached the lock screen and Home Screen (Liquid Glass off, Setup skipped by
   com.apple.purplebuddy prefs). Metal work started, route C (drg/GPU-METAL-ROUTES.md). Phase 1 is a freedreno KGSL
   backend in gpu/metal/fd-kgsl. Its test fdkgsl_test passed 3 runs out of 3 in TWRP on the real Adreno 512
   (clear + triangle exact, no faults; run with `bash scratch/fdk-twrp.sh`). Next: phase 2, the same backend on iOS through

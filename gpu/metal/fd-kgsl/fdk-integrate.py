@@ -126,6 +126,34 @@ fdkgsl_test = executable(
   install : false,
 )
 """)
+# freedreno_util.h DBG(): Darwin has no SYS_gettid (nor a public sys/syscall.h); print the Mach
+# thread port there instead
+patch(os.path.join(gal, "freedreno_util.h"),
+      """#include <sys/syscall.h>
+
+#define DBG(fmt, ...)                                                          \\
+   do {                                                                        \\
+      if (FD_DBG(MSGS))                                                        \\
+         mesa_logd("%5d: %s:%d: " fmt, ((pid_t)syscall(SYS_gettid)),           \\""",
+      """#ifdef __APPLE__
+#include <pthread.h>
+#define FD_DBG_TID() ((pid_t)pthread_mach_thread_np(pthread_self()))
+#else
+#include <sys/syscall.h>
+#define FD_DBG_TID() ((pid_t)syscall(SYS_gettid))
+#endif
+
+#define DBG(fmt, ...)                                                          \\
+   do {                                                                        \\
+      if (FD_DBG(MSGS))                                                        \\
+         mesa_logd("%5d: %s:%d: " fmt, FD_DBG_TID(),                           \\""",
+      "FD_DBG_TID()")
+# src/freedreno/meson.build: drm/ (fd_device, and the kgsl backend in it) is built only on KMS/DRM
+# systems; with the kgsl KMD it is needed on Darwin (iOS) too, which has no DRM
+patch(os.path.join(mesa, "src/freedreno/meson.build"),
+      "if system_has_kms_drm\n  subdir('drm')",
+      "if system_has_kms_drm or freedreno_kmds.contains('kgsl')\n  subdir('drm')",
+      "or freedreno_kmds.contains('kgsl')\n  subdir('drm')")
 s = open(dev).read()
 if 'version->name, "kgsl"' in s:
     sys.exit("by-name kgsl branch still present")

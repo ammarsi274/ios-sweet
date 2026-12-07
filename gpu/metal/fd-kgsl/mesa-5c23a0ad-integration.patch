@@ -87,6 +87,43 @@ index 944ce83..f58b010 100644
  libfreedreno_drm = static_library(
    'freedreno_drm',
    [
+diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
+index e8f01b8..7d4b9eb 100644
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -22,7 +22,7 @@ subdir('ir2')
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm or freedreno_kmds.contains('kgsl')
+   subdir('drm')
+ endif
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_util.h b/src/gallium/drivers/freedreno/freedreno_util.h
+index dadc306..162fea8 100644
+--- a/src/gallium/drivers/freedreno/freedreno_util.h
++++ b/src/gallium/drivers/freedreno/freedreno_util.h
+@@ -95,12 +95,18 @@ extern bool fd_binning_enabled;
+ 
+ #include <unistd.h>
+ #include <sys/types.h>
++#ifdef __APPLE__
++#include <pthread.h>
++#define FD_DBG_TID() ((pid_t)pthread_mach_thread_np(pthread_self()))
++#else
+ #include <sys/syscall.h>
++#define FD_DBG_TID() ((pid_t)syscall(SYS_gettid))
++#endif
+ 
+ #define DBG(fmt, ...)                                                          \
+    do {                                                                        \
+       if (FD_DBG(MSGS))                                                        \
+-         mesa_logd("%5d: %s:%d: " fmt, ((pid_t)syscall(SYS_gettid)),           \
++         mesa_logd("%5d: %s:%d: " fmt, FD_DBG_TID(),                           \
+                                         __func__, __LINE__,                    \
+                                         ##__VA_ARGS__);                        \
+    } while (0)
 diff --git a/src/gallium/drivers/freedreno/meson.build b/src/gallium/drivers/freedreno/meson.build
 index b04379b..ef617a0 100644
 --- a/src/gallium/drivers/freedreno/meson.build
