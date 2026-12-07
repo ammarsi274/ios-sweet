@@ -39,6 +39,10 @@ kgsl_pipe_get_param(struct fd_pipe *pipe, enum fd_param_id param, uint64_t *valu
    case FD_SUSPEND_COUNT:
       *value = 0;
       return 0;
+   case FD_UCHE_TRAP_BASE:
+   case FD_HIGHEST_BANK_BIT:
+   case FD_VA_SIZE:
+      return -1;   /* optional: freedreno falls back to its device table */
    default:
       ERROR_MSG("invalid param id: %d", param);
       return -1;

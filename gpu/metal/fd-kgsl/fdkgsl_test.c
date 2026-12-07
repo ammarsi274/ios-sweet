@@ -26,6 +26,7 @@
 #include "util/xmlconfig.h"
 #include "util/driconf.h"
 #include "tgsi/tgsi_from_mesa.h"
+#include "compiler/glsl_types.h"
 
 #include "freedreno/drm/freedreno_drm_public.h"
 
@@ -89,6 +90,9 @@ main(int argc, char **argv)
       perror(path);
       return 2;
    }
+
+   /* the type cache the shader compiler uses; Mesa's API frontends take this reference */
+   glsl_type_singleton_init_or_ref();
 
    driOptionCache info = {0}, options = {0};
    driParseOptionInfo(&info, fdk_driconf, ARRAY_SIZE(fdk_driconf));

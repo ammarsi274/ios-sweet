@@ -3,8 +3,9 @@
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
 - **2026-12-06 (latest):** boot #25 reached the lock screen and Home Screen (Liquid Glass off, Setup skipped by
   com.apple.purplebuddy prefs). Metal work started, route C (drg/GPU-METAL-ROUTES.md). Phase 1 is a freedreno KGSL
-  backend in gpu/metal/fd-kgsl. It builds as a static aarch64 test (scratch/fdk/fdkgsl_test) and has not run on the
-  phone yet. Next is a TWRP RAM-boot run: `bash scratch/fdk-twrp.sh`.
+  backend in gpu/metal/fd-kgsl. Its test fdkgsl_test passed 3 runs out of 3 in TWRP on the real Adreno 512
+  (clear + triangle exact, no faults; run with `bash scratch/fdk-twrp.sh`). Next: phase 2, the same backend on iOS through
+  kgsl_ios.c/DrgGPU.
 - **2026-12-05:** boot #12 = no panic; boot #11's mass self-SIGKILL fixed (iOS 27 posix_spawnattr stores
   crash_count/throttle_timeout at +0xb4/+0xb8 where xnu-12377 reads kqworkloop limits -> kernel fatal-port SIGKILL;
   set_crash_count_np store nop'd in cache .42). Now: backboardd SIGSEGV in CoreBrightness because the DRG

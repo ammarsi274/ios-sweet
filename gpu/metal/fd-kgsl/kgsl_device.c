@@ -7,7 +7,7 @@
 static void
 kgsl_device_destroy(struct fd_device *dev)
 {
-   free(to_kgsl_device(dev));
+   /* nothing: fd_device_del() frees the device itself after this (as msm_device_destroy) */
 }
 
 static struct fd_bo *
