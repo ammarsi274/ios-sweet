@@ -1,0 +1,102 @@
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+index 6c64e64..356ea98 100644
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -20,6 +20,9 @@
+ #include "freedreno_priv.h"
+ 
+ struct fd_device *msm_device_new(int fd, drmVersionPtr version);
++#if HAVE_FREEDRENO_KGSL
++struct fd_device *kgsl_device_new(int fd);
++#endif
+ #ifdef HAVE_FREEDRENO_VIRTIO
+ struct fd_device *virtio_device_new(int fd, drmVersionPtr version);
+ #endif
+@@ -35,6 +38,15 @@ fd_device_new(int fd)
+ 
+    os_get_page_size(&os_page_size);
+ 
++#if HAVE_FREEDRENO_KGSL
++   /* KGSL (Qualcomm's /dev/kgsl-3d0) answers DEVICE_GETPROPERTY; it is not a DRM device. */
++   dev = kgsl_device_new(fd);
++   if (dev) {
++      version = NULL;
++      goto out;
++   }
++#endif
++
+    /* figure out if we are kgsl or msm drm driver: */
+    version = drmGetVersion(fd);
+    if (!version) {
+@@ -65,11 +77,6 @@ fd_device_new(int fd)
+        * extra guest<->host round trips associated with pipe creation:
+        */
+       use_heap = true;
+-#endif
+-#if HAVE_FREEDRENO_KGSL
+-   } else if (!strcmp(version->name, "kgsl")) {
+-      DEBUG_MSG("kgsl DRM device");
+-      dev = kgsl_device_new(fd);
+ #endif
+    }
+ 
+@@ -79,7 +86,8 @@ fd_device_new(int fd)
+    }
+ 
+ out:
+-   drmFreeVersion(version);
++   if (version)
++      drmFreeVersion(version);
+ 
+    if (!dev)
+       return NULL;
+diff --git a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
+index 944ce83..f58b010 100644
+--- a/src/freedreno/drm/meson.build
++++ b/src/freedreno/drm/meson.build
+@@ -65,6 +65,18 @@ if freedreno_kmds.contains('virtio')
+   libfreedreno_drm_link_with += libvdrm
+ endif
+ 
++libfreedreno_drm_kgsl_files = files(
++  'kgsl/kgsl_bo.c',
++  'kgsl/kgsl_device.c',
++  'kgsl/kgsl_pipe.c',
++  'kgsl/kgsl_priv.h',
++  'kgsl/kgsl_ringbuffer_sp.c',
++)
++if freedreno_kmds.contains('kgsl')
++  libfreedreno_drm_files += libfreedreno_drm_kgsl_files
++  libfreedreno_drm_flags += '-DHAVE_FREEDRENO_KGSL=1'
++endif
++
+ libfreedreno_drm = static_library(
+   'freedreno_drm',
+   [
+diff --git a/src/gallium/drivers/freedreno/meson.build b/src/gallium/drivers/freedreno/meson.build
+index b04379b..ef617a0 100644
+--- a/src/gallium/drivers/freedreno/meson.build
++++ b/src/gallium/drivers/freedreno/meson.build
+@@ -322,3 +322,22 @@ gmemtool = executable(
+   build_by_default : with_tools.contains('freedreno'),
+   install : false,
+ )
++
++fdkgsl_test = executable(
++  'fdkgsl_test',
++  ['fdkgsl_test.c', 'fdk_renderonly_stub.c', freedreno_tracepoints[1], freedreno_xml_header_files],
++  include_directories : [freedreno_includes, include_directories('../../winsys')],
++  dependencies : [idep_nir, idep_mesautil, idep_u_tracepoints, idep_xmlconfig],
++  link_with : [
++    libfreedrenowinsys,
++    libfreedreno,
++    libfreedreno_drm,
++    libfreedreno_ir2,
++    libfreedreno_ir3,
++    libfreedreno_layout,
++    libgallium,
++    libfreedreno_perfcntrs,
++  ],
++  build_by_default : false,
++  install : false,
++)

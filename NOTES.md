@@ -1,7 +1,11 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
-- **2026-12-05 (latest):** boot #12 = no panic; boot #11's mass self-SIGKILL fixed (iOS 27 posix_spawnattr stores
+- **2026-12-06 (latest):** boot #25 reached the lock screen and Home Screen (Liquid Glass off, Setup skipped by
+  com.apple.purplebuddy prefs). Metal work started, route C (drg/GPU-METAL-ROUTES.md). Phase 1 is a freedreno KGSL
+  backend in gpu/metal/fd-kgsl. It builds as a static aarch64 test (scratch/fdk/fdkgsl_test) and has not run on the
+  phone yet. Next is a TWRP RAM-boot run: `bash scratch/fdk-twrp.sh`.
+- **2026-12-05:** boot #12 = no panic; boot #11's mass self-SIGKILL fixed (iOS 27 posix_spawnattr stores
   crash_count/throttle_timeout at +0xb4/+0xb8 where xnu-12377 reads kqworkloop limits -> kernel fatal-port SIGKILL;
   set_crash_count_np store nop'd in cache .42). Now: backboardd SIGSEGV in CoreBrightness because the DRG
   AppleARMBacklight lacks backlight-calibration-parameters / backlight-marketing-table -> SpringBoard exit(255);
