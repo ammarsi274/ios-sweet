@@ -82,6 +82,10 @@ static void
 kgsl_pipe_destroy(struct fd_pipe *pipe)
 {
    struct kgsl_pipe *kp = to_kgsl_pipe(pipe);
+   if (debug_get_bool_option("FDK_STATS", false))
+      mesa_logi("fd-kgsl: %" PRIu64 " submits, %" PRIu64 " IBs, %" PRIu64 " GPU_COMMANDs, "
+                "largest IB list %u, cap %u", kgsl_stats.submits, kgsl_stats.ibs,
+                kgsl_stats.commands, kgsl_stats.max_ibs, kgsl_max_ibs());
    if (kp->context_id) {
       struct kgsl_drawctxt_destroy req = { .drawctxt_id = kp->context_id };
       fdk_ioctl(pipe->dev->fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);

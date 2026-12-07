@@ -70,21 +70,52 @@ flush_submit_list(struct list_head *submit_list)
    }
    fd_submit->out_fence->fence_fd = -1;
 
-   struct kgsl_gpu_command req = {
-      .flags = 0,
-      .cmdlist = (uintptr_t)cmds,
-      .cmdsize = sizeof(struct kgsl_command_object),
-      .numcmds = cmd_idx,
-      .context_id = kp->context_id,
-   };
+   /* DrgGPU takes at most DRGPU_UC_MAX_IBS (16) IBs per submit (gpu/drgpu/drgpu_uc.h,
+    * DrgGPU::submit). The IBs run in order on one context either way, so a longer list goes as
+    * several GPU_COMMANDs; the fence is the last one's timestamp. FDK_MAX_IBS (1..16) lowers the
+    * cap, to exercise the split on real KGSL. */
+   unsigned max_ibs = kgsl_max_ibs();
+   kgsl_stats.submits++;
+   kgsl_stats.ibs += cmd_idx;
+   kgsl_stats.max_ibs = MAX2(kgsl_stats.max_ibs, cmd_idx);
+   unsigned done = 0;
+   ret = 0;
+   do {
+      unsigned n = MIN2(cmd_idx - done, max_ibs);
+      struct kgsl_gpu_command req = {
+         .flags = 0,
+         .cmdlist = (uintptr_t)&cmds[done],
+         .cmdsize = sizeof(struct kgsl_command_object),
+         .numcmds = n,
+         .context_id = kp->context_id,
+      };
 
-   ret = fdk_ioctl(pipe->dev->fd, IOCTL_KGSL_GPU_COMMAND, &req);
-   if (ret) {
-      ERROR_MSG("GPU_COMMAND failed: %d (%s), %u IBs", ret, strerror(errno), cmd_idx);
-   } else {
+      ret = fdk_ioctl(pipe->dev->fd, IOCTL_KGSL_GPU_COMMAND, &req);
+      if (ret) {
+         ERROR_MSG("GPU_COMMAND failed: %d (%s), IBs %u..%u of %u", ret, strerror(errno), done,
+                   done + n, cmd_idx);
+         break;
+      }
       fd_submit->out_fence->kfence = req.timestamp;
-   }
+      kgsl_stats.commands++;
+      done += n;
+   } while (done < cmd_idx);
    return ret;
+}
+
+#define KGSL_DRGPU_MAX_IBS 16
+
+struct kgsl_submit_stats kgsl_stats;
+
+unsigned
+kgsl_max_ibs(void)
+{
+   static unsigned cap;
+   if (!cap) {
+      unsigned v = (unsigned)debug_get_num_option("FDK_MAX_IBS", KGSL_DRGPU_MAX_IBS);
+      cap = (v >= 1 && v <= KGSL_DRGPU_MAX_IBS) ? v : KGSL_DRGPU_MAX_IBS;
+   }
+   return cap;
 }
 
 struct fd_submit *

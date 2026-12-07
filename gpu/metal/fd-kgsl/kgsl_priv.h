@@ -79,6 +79,13 @@ FD_DEFINE_CAST(fd_pipe, kgsl_pipe);
 
 struct fd_pipe *kgsl_pipe_new(struct fd_device *dev, enum fd_pipe_id id, uint32_t prio);
 struct fd_submit *kgsl_submit_sp_new(struct fd_pipe *pipe);
+unsigned kgsl_max_ibs(void);
+/* submit counters, printed at pipe teardown when FDK_STATS=1 (single-threaded test use) */
+struct kgsl_submit_stats {
+   uint64_t submits, ibs, commands;
+   unsigned max_ibs;
+};
+extern struct kgsl_submit_stats kgsl_stats;
 
 struct kgsl_bo {
    struct fd_bo base;

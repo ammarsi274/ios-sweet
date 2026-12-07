@@ -67,6 +67,27 @@ patch(dev,
    if (version)
       drmFreeVersion(version);""",
       "   if (version)\n      drmFreeVersion(version);")
+# iOS: kgsl_ios.c knows its device by the exact fd kgsl_open() returned (gpu/drgles/kgsl_ios.c
+# dev_of), so a dup() is an unknown fd there. Use the caller's fd as is; it stays the caller's to close.
+patch(dev,
+      """   int dup_fd = os_dupfd_cloexec(fd);""",
+      """#if HAVE_FREEDRENO_KGSL && defined(__APPLE__)
+   if (kgsl_is_fd(fd))
+      return fd_device_new(fd);   /* closefd stays 0 */
+#endif
+   int dup_fd = os_dupfd_cloexec(fd);""",
+      "if (kgsl_is_fd(fd))")
+patch(dev,
+      """#if HAVE_FREEDRENO_KGSL
+struct fd_device *kgsl_device_new(int fd);
+#endif""",
+      """#if HAVE_FREEDRENO_KGSL
+struct fd_device *kgsl_device_new(int fd);
+#ifdef __APPLE__
+int kgsl_is_fd(int fd);   /* gpu/drgles/kgsl_ios.c */
+#endif
+#endif""",
+      "int kgsl_is_fd(int fd);")
 # the old by-name kgsl branch would now be a second, unreachable call path; drop it
 patch(dev,
       """#if HAVE_FREEDRENO_KGSL

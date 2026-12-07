@@ -85,11 +85,22 @@ main(int argc, char **argv)
    const char *path = argc > 1 ? argv[1] : "/dev/kgsl-3d0";
    setvbuf(stdout, NULL, _IOLBF, 0);
 
+#ifdef __APPLE__
+   /* iOS: DrgGPU through gpu/drgles/kgsl_ios.c, which hands out its own fd for the connection */
+   extern int kgsl_open(int flags);
+   (void)path;
+   int fd = kgsl_open(O_CLOEXEC);
+   if (fd < 0) {
+      fprintf(stderr, "kgsl_open: %d\n", fd);
+      return 2;
+   }
+#else
    int fd = open(path, O_RDWR | O_CLOEXEC);
    if (fd < 0) {
       perror(path);
       return 2;
    }
+#endif
 
    /* the type cache the shader compiler uses; Mesa's API frontends take this reference */
    glsl_type_singleton_init_or_ref();
@@ -203,6 +214,70 @@ main(int argc, char **argv)
           "fence %s, (4,4)=0x%08x (59,59)=0x%08x (4,59)=0x%08x (59,4)=0x%08x (green 0xff00ff00)",
           done ? "ok" : "TIMEOUT", a, b, c, d);
 
+   /* 3. many draws in one batch: the command ring grows, so one submit carries several IBs
+    * (with FDK_MAX_IBS=1 each goes as its own GPU_COMMAND). 4000 red rectangles over the right
+    * half; then the left half is checked unchanged. */
+   {
+      float rv[6][8] = {   /* the rectangle x in [0,1], y in [-1,1]: the right half */
+         { 0, -1, 0, 1,   1, 0, 0, 1 },
+         { 1, -1, 0, 1,   1, 0, 0, 1 },
+         { 1,  1, 0, 1,   1, 0, 0, 1 },
+         { 0, -1, 0, 1,   1, 0, 0, 1 },
+         { 1,  1, 0, 1,   1, 0, 0, 1 },
+         { 0,  1, 0, 1,   1, 0, 0, 1 },
+      };
+      struct pipe_resource *rbuf =
+         pipe_buffer_create_with_data(ctx, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT,
+                                      sizeof(rv), rv);
+      struct pipe_vertex_buffer rvb = { .buffer.resource = rbuf };
+      for (int i = 0; i < 4000; i++) {
+         ctx->set_vertex_buffers(ctx, 1, &rvb);
+         util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, 0, 6);
+      }
+      done = finish(screen, ctx);
+      uint32_t r1 = read_px(ctx, rt, 59, 4), r2 = read_px(ctx, rt, 59, 59), l1 = read_px(ctx, rt, 4, 4);
+      const uint32_t red = 0xff0000ff;
+      /* which half is red depends on the y orientation; x > 32 is red in both */
+      int many_ok = r1 == red && r2 == red && l1 == green;
+      result("many", done && many_ok,
+             "4000 draws, fence %s, (59,4)=0x%08x (59,59)=0x%08x (4,4)=0x%08x (red 0xff0000ff)",
+             done ? "ok" : "TIMEOUT", r1, r2, l1);
+      pipe_resource_reference(&rbuf, NULL);
+   }
+
+   /* 4. deferred flushes: freedreno queues them and merges them into one KGSL submit (msm
+    * does the same), the one way a submit carries many IBs. 40 x (draw, deferred flush),
+    * alternating green/red over the left half; the last (red) must win. */
+   {
+      float hv[2][6][8];
+      for (int c = 0; c < 2; c++) {
+         static const float xy[6][2] = { {-1,-1}, {0,-1}, {0,1}, {-1,-1}, {0,1}, {-1,1} };
+         for (int v = 0; v < 6; v++) {
+            float col[4] = { c ? 1.0f : 0.0f, c ? 0.0f : 1.0f, 0, 1 };
+            float e[8] = { xy[v][0], xy[v][1], 0, 1, col[0], col[1], col[2], col[3] };
+            memcpy(hv[c][v], e, sizeof(e));
+         }
+      }
+      struct pipe_resource *hb[2];
+      for (int c = 0; c < 2; c++)
+         hb[c] = pipe_buffer_create_with_data(ctx, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT,
+                                              sizeof(hv[c]), hv[c]);
+      for (int i = 0; i < 40; i++) {
+         struct pipe_vertex_buffer b = { .buffer.resource = hb[i & 1] };
+         ctx->set_vertex_buffers(ctx, 1, &b);
+         util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, 0, 6);
+         ctx->flush(ctx, NULL, PIPE_FLUSH_DEFERRED);
+      }
+      done = finish(screen, ctx);
+      uint32_t a1 = read_px(ctx, rt, 4, 4), a2 = read_px(ctx, rt, 4, 59), b1 = read_px(ctx, rt, 59, 30);
+      const uint32_t red = 0xff0000ff;
+      result("deferred", done && a1 == red && a2 == red && b1 == red,
+             "40 deferred flushes, fence %s, (4,4)=0x%08x (4,59)=0x%08x (59,30)=0x%08x (red)",
+             done ? "ok" : "TIMEOUT", a1, a2, b1);
+      for (int c = 0; c < 2; c++)
+         pipe_resource_reference(&hb[c], NULL);
+   }
+
    /* write the whole target as a PPM for a picture of the result */
    struct pipe_transfer *xfer;
    uint8_t *map = pipe_texture_map(ctx, rt, 0, 0, PIPE_MAP_READ, 0, 0, W, H, &xfer);
@@ -229,7 +304,12 @@ main(int argc, char **argv)
    pipe_resource_reference(&rt, NULL);
    ctx->destroy(ctx);
    screen->destroy(screen);
+#ifdef __APPLE__
+   extern int kgsl_close(int fd);
+   kgsl_close(fd);
+#else
    close(fd);
+#endif
 
    printf("FDKGSL done: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
    return failures ? 1 : 0;

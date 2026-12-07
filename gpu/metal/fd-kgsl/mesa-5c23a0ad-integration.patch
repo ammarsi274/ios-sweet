@@ -1,18 +1,21 @@
 diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
-index 6c64e64..356ea98 100644
+index 6c64e64..348611d 100644
 --- a/src/freedreno/drm/freedreno_device.c
 +++ b/src/freedreno/drm/freedreno_device.c
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,12 @@
  #include "freedreno_priv.h"
  
  struct fd_device *msm_device_new(int fd, drmVersionPtr version);
 +#if HAVE_FREEDRENO_KGSL
 +struct fd_device *kgsl_device_new(int fd);
++#ifdef __APPLE__
++int kgsl_is_fd(int fd);   /* gpu/drgles/kgsl_ios.c */
++#endif
 +#endif
  #ifdef HAVE_FREEDRENO_VIRTIO
  struct fd_device *virtio_device_new(int fd, drmVersionPtr version);
  #endif
-@@ -35,6 +38,15 @@ fd_device_new(int fd)
+@@ -35,6 +41,15 @@ fd_device_new(int fd)
  
     os_get_page_size(&os_page_size);
  
@@ -28,7 +31,7 @@ index 6c64e64..356ea98 100644
     /* figure out if we are kgsl or msm drm driver: */
     version = drmGetVersion(fd);
     if (!version) {
-@@ -65,11 +77,6 @@ fd_device_new(int fd)
+@@ -65,11 +80,6 @@ fd_device_new(int fd)
         * extra guest<->host round trips associated with pipe creation:
         */
        use_heap = true;
@@ -40,7 +43,7 @@ index 6c64e64..356ea98 100644
  #endif
     }
  
-@@ -79,7 +86,8 @@ fd_device_new(int fd)
+@@ -79,7 +89,8 @@ fd_device_new(int fd)
     }
  
  out:
@@ -50,6 +53,17 @@ index 6c64e64..356ea98 100644
  
     if (!dev)
        return NULL;
+@@ -135,6 +146,10 @@ fail:
+ struct fd_device *
+ fd_device_new_dup(int fd)
+ {
++#if HAVE_FREEDRENO_KGSL && defined(__APPLE__)
++   if (kgsl_is_fd(fd))
++      return fd_device_new(fd);   /* closefd stays 0 */
++#endif
+    int dup_fd = os_dupfd_cloexec(fd);
+    struct fd_device *dev = fd_device_new(dup_fd);
+    if (dev)
 diff --git a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
 index 944ce83..f58b010 100644
 --- a/src/freedreno/drm/meson.build
