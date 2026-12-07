@@ -55,6 +55,7 @@ freedreno on KGSL:
 - Host proof (x86_64, softpipe): `bash air/air-host-build.sh && bash air/air-host-check.sh`. It runs OneiOS's
   seven host checks (one has two parts), with the same commands and expected strings; their script is not run.
   2026-12-07: 8/8 PASS (frontend, compute ×2, render, argbufs ×2 with draw-argbuf "0 of 20 checks failed", surface, no-gpu).
+- iOS build: `bash air/air-ios-build.sh` (phase-2 toolchain, then the drgles link). Output `/root/fdk/ios-out/air_metal_test`: arm64, signed, minos 16.0, ARMv8.0 only, links only against iOS 27 exports. Not run yet.
 - aarch64 TWRP build: `bash air/air-a64-build.sh` (freedreno and softpipe, `-Dfdk-air-screen=freedreno`). It links
   phase 1's `fdk_renderonly_stub.c`. Built 2026-12-07 (static, 10.2 MB stripped). Run it with `bash air/air-twrp.sh`
   in TWRP. 2026-12-07 on the real Adreno 512 ("FD512"): compute, render and draw-argbuf (0 of 20 failed) all PASS. One fix was needed: on a5xx the freedreno build passes slot 0 without the Panfrost user_buffer, because freedreno ignores buffer_offset on a user_buffer constbuf.
