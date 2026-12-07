@@ -48,6 +48,30 @@ env:
   MACHINE_CONFIG: ${{ inputs.machine_config || ((inputs.board || (github.ref_name == 'drg-port' && 'drg' || 'sweet')) == 'drg' && 'DRG' || 'SWEET') }}
 
 jobs:
+  # Metal route C, phase 6: the DrgMetal plug-in (Objective-C, needs the iPhoneOS SDK's Foundation/Metal). Its own
+  # job: it does not touch the kernel build, and its failure does not fail the run (checked in WSL afterwards).
+  drgmetal:
+    if: ${{ inputs.xnu == '12377' }}
+    runs-on: macos-26
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 26.5
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.5.app
+          xcodebuild -version
+          [ "$(xcodebuild -version | head -1)" = "Xcode 26.5" ] || { echo "::error::expected Xcode 26.5"; exit 1; }
+      - name: Build DrgMetal
+        shell: bash
+        run: bash gpu/metal/plugin/build-drgmetal-ci.sh out-drgmetal
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: drgmetal-plugin
+          path: out-drgmetal/
+          if-no-files-found: warn
+
   build:
     # macos-14 (the last image with Xcode 15) is retired. macos-15's oldest Xcode
     # is 16.0; its iig emits IORPC.kernelContent, which xnu-8796 lacks, so the

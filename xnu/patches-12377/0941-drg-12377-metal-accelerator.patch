@@ -1,0 +1,180 @@
+xnu-12377 port: NEW: 0941: DRG Metal accelerator (route C, phase 6). Publishes the IOAcceleratorES service that iOS 27's Metal and
+QuartzCore look for, as DrgGPU's child, with MetalPluginName DrgMetal and MetalPluginClassName DrgMetalDevice.
+
+Proven offline (2026-12-07; ios-sweet gpu/metal/discovery/README.md, drg/GPU-METAL-ROUTES.md phase 4-6):
+- Metal (0x1a5afe000): IOServiceMatching("IOAcceleratorES") -> every service -> MetalPluginName ->
+  /System/Library/Extensions/<name>.bundle -> MetalPluginClassName (classNamed:, else principalClass, a subclass of
+  _MTLDevice) -> [[cls alloc] initWithAcceleratorPort:]; a nil device is skipped (cbz at Metal+0x40540).
+- QuartzCore __CAMetalContextCreate_block_invoke: up to 300 IOAcceleratorES lookups with usleep (the ~30 s wait of
+  every boot so far, 0 found), then MTLCreateSystemDefaultDevice. With this service the wait ends at once.
+- Our kernel has no IOAcceleratorES class (Apple's IOGPUFamily is not in it). Metal matches by class name only.
+- The plug-in (DrgMetal.bundle, OneiOS/Jesvi redwoodmetal.m) opens DrgGPU itself (kgsl_ios.c); its
+  -initWithAcceleratorPort: keeps the port and needs no user client of this service (Jesvi measured Apple's type 1
+  open unsupported). So every IOServiceOpen here is refused.
+- The plug-in's log (m2m.h): a row is streamed as refused opens, type 0x41477fff = new row, 0x414770cc = character
+  cc; ours adds 0x41477ffe = end of row. Each finished row becomes one kernel log line.
+- OpenGLES (proved in the cache): eagl_init now passes this service to gfxInitializeLibrary, which reads
+  IOGLESBundleName and IOGLESMetalBundleName (both absent) and leaves by the same tail as with no service (device
+  mask 0; the service array is read only inside gfxInitializeLibrary; OpenGLES.framework has no GLRendererFloat
+  plug-in, so no plug-in ever sees it). EAGLMemoryNotificationRecycling sets "EnableDataBufferCleanup" on it:
+  IOService::setProperties answers unsupported.
+Boot-arg drgmetal=0: not published (Metal then finds no device, as before this patch).
+
+diff --git a/iokit/Kernel/arm/DrgGPU.cpp b/iokit/Kernel/arm/DrgGPU.cpp
+index a869fa06b04f13b3fa620c9c1da9271272521344..37c18e4acb493529986df62cb89a7c6f8a6b6494 100755
+--- a/iokit/Kernel/arm/DrgGPU.cpp
++++ b/iokit/Kernel/arm/DrgGPU.cpp
+@@ -771,6 +771,145 @@ DrgGPU::selfTest(void)
+ 	return rc == kIOReturnSuccess && os_atomic_load(&fIrqCount, relaxed) != irqs;
+ }
+ 
++/* ---- Metal (route C, phase 6): the accelerator iOS's Metal discovery looks for ----
++ * Metal and QuartzCore match IOServiceMatching("IOAcceleratorES"), read MetalPluginName ->
++ * /System/Library/Extensions/<name>.bundle and MetalPluginClassName, and give this service to the plug-in's
++ * -initWithAcceleratorPort:. The plug-in (DrgMetal.bundle) opens DrgGPU itself (kgsl_ios.c), so this service has
++ * no user client: every IOServiceOpen is refused. Its log channel (m2m.h) streams short rows as refused opens:
++ * type 0x41477fff starts a row, 0x414770cc appends character cc (0x20..0x7e), 0x41477ffe ends it; each row is
++ * one line "DRG Metal: <process>[<pid>] <row>". Boot-arg drgmetal=0: not published.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++class DrgMetalAccelerator : public IOAcceleratorES {
++	OSDeclareDefaultStructors(DrgMetalAccelerator);
++
++public:
++	using IOService::newUserClient;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++	    LIBKERN_RETURNS_RETAINED IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    LIBKERN_RETURNS_RETAINED IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DrgMetalAccelerator, IOAcceleratorES);
++
++#define DRG_METAL_ROW_TYPE      0x41477000u     /* m2m.h: 0x41477000 | code */
++#define DRG_METAL_ROW_NEW       0xfffu
++#define DRG_METAL_ROW_END       0xffeu
++#define DRG_METAL_ROW_MAX       63              /* m2m.h M2M_ROW_MAX */
++#define DRG_METAL_ROW_SLOTS     8
++
++static struct drg_metal_row {
++	bool     used;
++	int      pid;
++	uint32_t len;
++	char     name[32];
++	char     text[DRG_METAL_ROW_MAX + 1];
++} gDrgMetalRow[DRG_METAL_ROW_SLOTS];
++static unsigned gDrgMetalRowNext;
++static IOLock *gDrgMetalRowLock;
++
++/* gDrgMetalRowLock held */
++static void
++drg_metal_row_flush(struct drg_metal_row *r)
++{
++	if (r->used && r->len != 0) {
++		r->text[r->len] = '\0';
++		IOLog("DRG Metal: %s[%d] %s\n", r->name, r->pid, r->text);
++	}
++	r->used = false;
++	r->len = 0;
++}
++
++static void
++drg_metal_row(uint32_t code)
++{
++	int pid = proc_selfpid();
++	struct drg_metal_row *r = NULL, *free_slot = NULL;
++
++	IOLockLock(gDrgMetalRowLock);
++	for (unsigned i = 0; i < DRG_METAL_ROW_SLOTS; i++) {
++		if (gDrgMetalRow[i].used && gDrgMetalRow[i].pid == pid) {
++			r = &gDrgMetalRow[i];
++		} else if (!gDrgMetalRow[i].used && free_slot == NULL) {
++			free_slot = &gDrgMetalRow[i];
++		}
++	}
++	if (code == DRG_METAL_ROW_NEW) {
++		if (r != NULL) {
++			drg_metal_row_flush(r);         /* a row left unfinished */
++		} else if (free_slot != NULL) {
++			r = free_slot;
++		} else {
++			r = &gDrgMetalRow[gDrgMetalRowNext++ % DRG_METAL_ROW_SLOTS];
++			drg_metal_row_flush(r);         /* another process's unfinished row */
++		}
++		r->used = true;
++		r->pid = pid;
++		r->len = 0;
++		proc_selfname(r->name, sizeof(r->name));
++	} else if (r != NULL) {
++		if (code == DRG_METAL_ROW_END) {
++			drg_metal_row_flush(r);
++		} else if (code >= 0x20 && code < 0x7f) {
++			r->text[r->len++] = (char)code;
++			if (r->len == DRG_METAL_ROW_MAX) {
++				drg_metal_row_flush(r);
++			}
++		}
++	}
++	IOLockUnlock(gDrgMetalRowLock);
++}
++
++IOReturn
++DrgMetalAccelerator::newUserClient(__unused task_t owningTask, __unused void *securityID, UInt32 type,
++    __unused OSDictionary *properties, IOUserClient **handler)
++{
++	if (handler != NULL) {
++		*handler = NULL;
++	}
++	if ((type & ~0xfffu) == DRG_METAL_ROW_TYPE && gDrgMetalRowLock != NULL) {
++		drg_metal_row(type & 0xfffu);
++	}
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++DrgMetalAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	return newUserClient(owningTask, securityID, type, (OSDictionary *)NULL, handler);
++}
++
++static void
++drg_metal_publish(IOService *gpu)
++{
++	uint32_t on = 1;
++	DrgMetalAccelerator *acc;
++
++	PE_parse_boot_argn("drgmetal", &on, sizeof(on));
++	if (!on) {
++		IOLog("DRG Metal: off (drgmetal=0)\n");
++		return;
++	}
++	gDrgMetalRowLock = IOLockAlloc();
++	acc = OSTypeAlloc(DrgMetalAccelerator);
++	if (gDrgMetalRowLock == NULL || acc == NULL || !acc->init() || !acc->attach(gpu)) {
++		IOLog("DRG Metal: accelerator not published\n");
++		OSSafeReleaseNULL(acc);
++		return;
++	}
++	acc->setProperty("MetalPluginName", "DrgMetal");
++	acc->setProperty("MetalPluginClassName", "DrgMetalDevice");
++	acc->registerService();
++	acc->release();                         /* the registry holds it (attach) */
++	IOLog("DRG Metal: IOAcceleratorES published (MetalPluginName DrgMetal, MetalPluginClassName DrgMetalDevice)\n");
++}
++
+ bool
+ DrgGPU::start(IOService *provider)
+ {
+@@ -860,6 +999,7 @@ DrgGPU::start(IOService *provider)
+ 	registerService();
+ 	IOLog("DRG GPU: Adreno 512 up (level %d%s, idle collapse %u ms)\n", fLevel,
+ 	    fDcvs ? ", DCVS" : ", fixed", fIdleMs);
++	drg_metal_publish(this);
+ 	return true;
+ }
+ 
