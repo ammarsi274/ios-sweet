@@ -103,4 +103,18 @@ if "            .mode = nir_var_function_temp,\n" in s or "         .mode = nir_
     s = s.replace("         .is_return = true,\n         .mode = nir_var_function_temp,\n",
                   "         .is_return = true,\n")
     open(a2n, "w").write(s)
+#  c) slot 0 at an aligned offset: the layer passes the resource (with buffer_offset) AND user_buffer = the
+#     mapping at offset 0, for Panfrost, which reads user_buffer + buffer_offset. freedreno a5xx keeps
+#     user_buffer (fd_set_constant_buffer uploads it only for gen >= 6) and then loses the offset both ways:
+#     ir3_emit_user_consts reads user_buffer + range.start, ir3_upload_user_constbuf re-uploads the mapping
+#     from 0 and overwrites buffer_offset. Its resource path uses buffer_offset + range.start. Seen on the
+#     Adreno 512 in TWRP 2026-12-07: a member at offset 64 read 7.5 (offset 0) where 9.25 is the answer.
+s = open(am).read()
+old = "            cb.buffer = b->res;\n            if (r->index == 0)\n               cb.user_buffer = b->map;\n"
+new = ("            cb.buffer = b->res;\n#if !defined(FDK_AIR_FREEDRENO)\n            if (r->index == 0)\n"
+       "               cb.user_buffer = b->map;\n#endif\n")
+if new not in s:
+    if old not in s:
+        sys.exit("anchor not found: slot-0 user_buffer in air_metal.c")
+    open(am, "w").write(s.replace(old, new, 1))
 print("air integrated into", mesa)

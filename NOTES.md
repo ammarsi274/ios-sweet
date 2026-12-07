@@ -3,8 +3,8 @@
 ## >>> iOS 27 port handoff, 2026-11-30 (read first; master plan: F:\Nokia-HackiOs\CORE-PLAN.md, facts: drg/IOS27-FEASIBILITY.md) <<<
 - **2026-12-07 (latest):** Metal phase 3: the AIR Metal layer (OneiOS/Jesvi-iOS, MIT) runs on our Mesa with a
   freedreno KGSL screen (`gpu/metal/fd-kgsl/air/`). Host checks pass 8/8 on softpipe. The aarch64 `air_metal_test`
-  is built (`scratch/fdk/air/`). It has not run on the phone: that needs the user's OK, then `bash
-  gpu/metal/fd-kgsl/air/air-twrp.sh` in TWRP. Details: drg/GPU-METAL-ROUTES.md "Phase 3".
+  PASSES on the real Adreno 512 in TWRP (`air/air-twrp.sh`). On "FD512": compute, render, and argument buffers
+  0/20 failed. One fix: freedreno a5xx drops buffer_offset when a constbuf has a user_buffer. Next: the iOS build of the layer. Details: drg/GPU-METAL-ROUTES.md "Phase 3".
 - **2026-12-07:** Metal phase 2 built, not run. Mesa freedreno + the KGSL backend + drgles kgsl_ios.c are
   linked into an iOS arm64 Mach-O, `/root/fdk/ios-out/fdkgsl_test`. It links only against names the phone's iOS 27
   dyld cache exports, and the format, signature and ARMv8.0 checks pass. It needs booted iOS, so it runs at the next

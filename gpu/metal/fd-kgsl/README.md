@@ -57,7 +57,7 @@ freedreno on KGSL:
   2026-12-07: 8/8 PASS (frontend, compute ×2, render, argbufs ×2 with draw-argbuf "0 of 20 checks failed", surface, no-gpu).
 - aarch64 TWRP build: `bash air/air-a64-build.sh` (freedreno and softpipe, `-Dfdk-air-screen=freedreno`). It links
   phase 1's `fdk_renderonly_stub.c`. Built 2026-12-07 (static, 10.2 MB stripped). Run it with `bash air/air-twrp.sh`
-  in TWRP; it has not been run on the phone yet.
+  in TWRP. 2026-12-07 on the real Adreno 512 ("FD512"): compute, render and draw-argbuf (0 of 20 failed) all PASS. One fix was needed: on a5xx the freedreno build passes slot 0 without the Panfrost user_buffer, because freedreno ignores buffer_offset on a user_buffer constbuf.
 
 Build (WSL): `bash fdk-build.sh configure && bash fdk-build.sh build src/gallium/drivers/freedreno/fdkgsl_test`
 after `python3 -I fdk-integrate.py /root/ext/mesa <this dir>`.

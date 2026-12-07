@@ -18,6 +18,8 @@ for f in air_metal_test phiconst.bc tid_store.bc fragpos.bc argbuf_set.bc argbuf
 done
 adb shell 'cd /tmp/air; chmod 755 air_metal_test; dmesg -c >/dev/null 2>&1
   export HOME=/tmp MESA_SHADER_CACHE_DISABLE=true
+  # air_metal_test sets RWA_SOFTWARE=1 itself unless the environment has it (setenv overwrite 0): 0 = the GPU
+  export RWA_SOFTWARE=0
   run() { n=$1; shift; ./air_metal_test "$@" > $n.out 2>&1; echo "exit=$?" >> $n.out; }
   run gpu-tid tid_store.bc
   run gpu-fragpos --draw fragpos.bc fragPos 125
