@@ -66,6 +66,92 @@ is not in our kernel.
   proves what `CA::OGL::MetalContext` needs. (Jesvi's render server crashed on its Metal at start, cause unknown;
   OneiOS keeps backboardd off its Metal by default.)
 
+## Phase 5: what CoreAnimation's compositor asks of the device (QuartzCore 0x1842d4000)
+
+All addresses are iOS 27 cache addresses. Read with `selcalls.py`, `blcallers.py`, `fieldscan.py` and `dis3.py`.
+
+**Capabilities come from one plug-in method.** `CA::OGL::new_metal_context` (0x18447ae44) asks the device the following
+and stores each answer as a bit in the context (`+0xe2c`, `+0x10f8`):
+- `supportsFamily:` for 1001, 1002, 1003, 1004, 1005, 1007 and 1009 (Apple1 to Apple9);
+- `supportsTileShaders` (bit 0x20000), `supportsSIMDGroup`, `supportsSIMDShuffleAndFill`, `supportsSIMDReduction`,
+  `supportsNativeHardwareFP16`, `supportsRasterOrderGroups`;
+- `supportsYCBCRFormats12`, `supportsYCBCRPackedFormats12`, `supportsCorrectTextureUsageBits`, `supportsDestination:`
+  and `supportsMemorylessRenderTargets`.
+
+The plug-in defines none of these, so Metal's base `_MTLDevice` answers:
+- `-supportsFamily:` searches the family array at `+0x250`. `-initGPUFamilySupport` fills that array with
+  `getSupportedFamilies([self featureProfile])` (Metal 0x1a5b40b30).
+- `-supportsX` is `[self->+0x270 familySupportsX]`. That object is `_MTLDeviceFeatureQueries`, built by
+  `-initFeatureQueries` from `featureProfile` too. Each `familySupportsX` is one `supportsFamily:` call.
+
+The plug-in's `featureProfile` is 1. `getSupportedFamilies` is a jump table over profiles 0 to 13 whose cases
+fall through, so a higher profile adds families:
+
+| profile | adds | so the device has |
+|---|---|---|
+| 0 | 1001, 3001 | Apple1, Common1 |
+| **1** | **1002** | **Apple1, Apple2, Common1 (the plug-in's answer)** |
+| 4 | 1003, 3002 | adds Apple3 and Common2 |
+| 5 | 1004 | adds Apple4 |
+| 6 | 1005, 3003 | adds Apple5 and Common3 |
+| 7 | 1006, then 5001 for new-SDK programs | adds Apple6 and Metal3 |
+
+`_MTLDeviceFeatureQueries` tests these families, so on profile 1 CA reads:
+
+| query | family tested | answer |
+|---|---|---|
+| `familySupportsMemorylessRenderTargets` | Apple1 | **YES** |
+| `familySupportsTileShaders` | Apple4 | NO |
+| `familySupportsNativeHardwareFP16` | Apple4 | NO |
+| `familySupportsRasterOrderGroups` | Apple4 | NO |
+| `familySupportsSIMDGroup` | Apple6 | NO |
+| `familySupportsYCBCRFormats12` | Apple6 | NO |
+| `familySupportsSIMDReduction` | Apple7 | NO |
+| `familySupportsYCBCRPackedFormats12` | Apple7 | NO |
+| `familySupportsSIMDShuffleAndFill` | Apple8 | NO |
+
+**Tile shading.** `tile_simd_blur_surface`, `tile_downsample_surface` and the tile luma paths are virtual. The base
+`CA::OGL::Context` versions return 0 (0x184560a34), and `MetalContext` overrides them. `load_pipeline` and
+`load_pipeline_state` check each pipeline's family against the same `supportsFamily:` before building it. Proven: the
+device answers NO to tile shaders, and CA stores that as bit 17 (0x20000) of `+0xe2c`. Not yet proven: that every
+tile path tests that bit, or a family, before it runs. 56 places read `+0xe2c` (`fieldscan.py ... 0xe2c w`).
+
+**Memoryless is on.** CA turns memoryless attachments on when the device says YES, unless the environment has
+`CA_ENABLE_MEMORYLESS=0` (0x18447b434). The plug-in ignores the storage mode and gives every texture real memory,
+which reports Shared. This works, at a cost in memory. `CA_ENABLE_MEMORYLESS=0` in backboardd's environment is the
+switch if it does not.
+
+**IOSurface textures.** CA's `newTextureWithDescriptor:iosurface:plane:` calls are in `get_surface`, `copy_surface`,
+`update_surface`, `alloc_destination_texture` (the display target) and `create_surface_from_iosurface`.
+- **Today:** the plug-in copies the surface into a texture of its own and writes it back after drawing
+  (`redwoodmetal.m` `force_copy`).
+- **In-place import exists in the AIR layer:** the surface ID goes where Linux passes a dma-buf fd, through
+  `resource_from_handle` (`WINSYS_HANDLE_TYPE_FD`) to `fd_bo_from_dmabuf`.
+- **Our KGSL backend has no `bo_from_dmabuf`** (`fd-kgsl/kgsl_device.c`). `fd_bo_from_dmabuf` would call a NULL
+  pointer, which is a crash if anything takes that path. The hook to add calls GPUOBJ_IMPORT with the token
+  `kgsl_ios_surface_fd(id)`, and `kgsl_ios.c` already serves that token through DrgGPU's surface map. Then the
+  plug-in would choose import over copy. Until both exist, copy stays.
+
+**Selectors whose plug-in answer is wrong or empty:**
+
+| selector | CA function | plug-in | consequence |
+|---|---|---|---|
+| `encodeSignalEvent:value:`, `encodeWaitForEvent:value:` | `SharedEvent::encode_all`, `shared_event_submit` | no-op | CA's cross-queue ordering is not enforced |
+| `newSharedEventWithMachPort:` | `discover_shared_event` | base `_MTLDevice` only | nil |
+| `newHeapWithDescriptor:` | `update_surface_heap` | returns nil | CA allocates without a heap |
+| `newResourceGroupFromResources:count:`, `encodeCacheHint*` | `mark_cache_drop_hints` | nil or not implemented | hints only |
+| `setTileBytes:`, `dispatchThreadsPerTile:` | tile paths | refused | not reached (tile shaders NO) |
+
+**The poster stack** (PosterBoard, PosterKit, PosterUIFoundation, PosterLegibilityKit, WallpaperKit, CoverSheet, and the
+clock, emoji, gradient and photos posters; `selcalls.py` then `selgap.py` per image) calls little Metal of its own:
+- `newCommandQueue`: Metal's base class forwards it to `newCommandQueueWithDescriptor:`, which the plug-in defines;
+- `commandBuffer`, `commit`, `waitUntilCompleted` and `addCompletedHandler:`;
+- `newTextureWithDescriptor:iosurface:plane:` (PosterUIFoundation);
+- `replaceRegion:...` (ClockPoster);
+- `familyName` and `vendorName`.
+
+Everything else it draws goes through CoreAnimation, so it adds no gap beyond those above.
+
 ## Open, for phases 5 and 6
 
 - Sandbox: may PosterBoard and apps open `DrgGPUUserClient`? OneiOS names its classes `AGXAccelerator` /

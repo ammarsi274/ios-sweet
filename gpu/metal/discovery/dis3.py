@@ -72,6 +72,20 @@ for line in out.splitlines():
     extra = ''
     if m:
         tv = int(m.group(2), 16); n = name(tv); s = stub(tv)
+        if not s:                                    # objc_msgSend selector stub: adrp x1; add/ldr x1
+            b = rd(tv, 8)
+            if b and len(b) == 8:
+                i0, i1 = struct.unpack('<II', b)
+                if i0 & 0x9f00001f == 0x90000001:
+                    imm = ((i0 >> 29) & 3) | (((i0 >> 5) & 0x7ffff) << 2)
+                    if imm & (1 << 20): imm -= 1 << 21
+                    pg = (tv & ~0xfff) + (imm << 12)
+                    sel = None
+                    if i1 & 0xffc003ff == 0x91000021: sel = cstr_at(pg + ((i1 >> 10) & 0xfff))
+                    elif i1 & 0xffc003ff == 0xf9400021:
+                        v = rd(pg + ((i1 >> 10) & 0xfff) * 8, 8)
+                        if v: sel = cstr_at(ptr(struct.unpack('<Q', v)[0]))
+                    if sel: s = '[' + sel + ']'
         extra = f'   ; {n}' + (f' {s}' if s else '')
     m2 = re.match(r'adrp\s+(x\d+), 0x([0-9a-f]+)', ins)
     if m2: regs[m2.group(1)] = int(m2.group(2), 16)
