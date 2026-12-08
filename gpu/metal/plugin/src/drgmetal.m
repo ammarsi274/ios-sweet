@@ -2615,6 +2615,8 @@ rw_fc_collect(id function, struct rwa_function_constant *out, unsigned max, NSMu
 	float clearColors[8][4]; /* and its clear colour */
 	BOOL clearOnly;          /* a pass with a load action of Clear and no draw */
 	BOOL (^blit)(char *why, size_t size);   /* a blit encoder's command (copied; released below) */
+	id blitTarget;           /* the texture that blit writes, or nil (not retained: the block
+	                          * captured it, and holds it as long as this work lives) */
 	BOOL retained;           /* the objects below are retained (-redwoodRetainReferences) */
 	char *note;              /* (rwm_trace) what a blit does, in words */
 	unsigned pass;           /* (rwm_trace) which render pass recorded it */
@@ -4269,23 +4271,18 @@ rm_offered(const char *process, char *why, size_t why_size)
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 
 /*
- * One sample, STILL -- and this one needs its reason written down, because it is now the
- * narrower statement of the two this driver could make.
+ * 1, 2 and 4 samples: what the Adreno 512 gives (freedreno a5xx valid_sample_count), and
+ * now what an application gets end to end. A multisample attachment is made by the
+ * compiler library, filled by the pass, and resolved at -endEncoding into the pass's
+ * resolveTexture (rwa_texture_copy, a GPU blit). That resolve only reached the GPU once the
+ * library's multisample textures carried nr_storage_samples (fdk-air-integrate.py step 6;
+ * before it every blit check refused and the copy fell to a CPU copy of a recycled
+ * buffer). Proven on the Adreno in TWRP: 44/44 checks, 2x and 4x averaging seen
+ * (drg/BOOTLOG.md boot #27). MercuryPosterExtension asks for 2 (4 on its other path) and
+ * throws setupFailed on NO, with no one-sample fallback -- the wallpaper was blank for it.
  *
- * The compiler library does make multisample textures since docs/metal.md 10.34: the
- * Adreno gives 2 and 4 samples, a render pass of that count fills one, and a shader reads
- * one with read(coord, sample). So "count == 1" is no longer what this device CAN do with
- * a multisample texture.
- *
- * It is what this device can do with one for an APPLICATION, and that is what the
- * selector asks. An application that is told four samples makes a four-sample attachment
- * and then asks for its result in a one-sample texture -- MTLStoreActionMultisampleResolve,
- * or MTLRenderPassColorAttachmentDescriptor.resolveTexture -- and this driver has neither:
- * the contract stores what it has and resolves nothing. AppleMetalGLRenderer is exactly
- * such an application (its own six multisample fragment shaders are the ones 10.34 is
- * about), and a GL context given an MSAA config it cannot resolve is worse off than one
- * given none. So the yes waits for the resolve, and the measurement of the texture does
- * not wait for the yes: a test binds one without asking.
+ * The phone's binary carries this as a patch of the CI build (drgmetal-msaa-patch.py):
+ * the same {1,2,4}, 0x16 >> count & 1 for count <= 4.
  *
  * Note also that -supportsTextureSampleCount: is not a second answer to keep in step. It
  * is one instruction in _MTLDevice (0x181a17890) that tail-calls -supportsSampleCount:,
@@ -4293,7 +4290,7 @@ rm_offered(const char *process, char *why, size_t why_size)
  * both, and without it that forward would die on an unrecognized selector naming OUR
  * class (docs/metal.md 10.1's trap).
  */
-- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
 - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type
 			     pixelFormat:(NSUInteger)format
 			     sampleCount:(NSUInteger)samples
@@ -6600,6 +6597,15 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	NSMutableArray *writeBacks = nil;
 	for (RedwoodMetalWork *w in _work) {
 		if (w->blit != nil) {
+			/* A blit that writes a copied surface: the multisample resolve into a
+			 * CAMetalLayer drawable (MercuryPosterExtension's celosia pass, boot #28
+			 * follow-up), a copy or a mipmap into one. Skipped until now, so the GPU's
+			 * resolved frame never reached the IOSurface CoreAnimation shows. */
+			id t = w->blitTarget;
+			if ([t isKindOfClass:[RedwoodMetalTexture class]] && [t redwoodIsCopy]) {
+				if (writeBacks == nil) writeBacks = [NSMutableArray array];
+				if (![writeBacks containsObject:t]) [writeBacks addObject:t];
+			}
 			continue;
 		}
 		if (w->render != nil || w->clearOnly) {
@@ -7671,15 +7677,14 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		_store[i] = (unsigned)[attachment storeAction];
 		/* (the level and slice go to the library with each draw: rwa_draw.color_level) */
 		/*
-		 * A resolve is the one thing a multisample pass asks for that this driver
-		 * cannot do, and it is said out loud rather than ignored. The compiler
-		 * library makes multisample attachments and renders into them
-		 * (docs/metal.md 10.34), but it stores what it has and resolves nothing --
-		 * so for an application the one-sample texture it means to READ is the
-		 * resolveTexture, and that one would come back holding whatever it held
-		 * before. Silence here would read as a pass that drew nothing. The same
-		 * goes for MTLStoreActionMultisampleResolve on the depth attachment, which
-		 * nothing has asked for yet.
+		 * The resolve: the one-sample texture an application means to READ after a
+		 * multisample pass is the resolveTexture, filled at -endEncoding by a GPU
+		 * blit from this attachment (rwa_texture_copy averages the samples; proven
+		 * on the Adreno, drg/BOOTLOG.md boot #27). Level 0, slice 0 of both:
+		 * resolveLevel/resolveSlice are not read (Mercury never sets them; its
+		 * selectors have no setResolveLevel:/setResolveSlice:, so Metal's 0 is what
+		 * it means). A depth MultisampleResolve is not done:
+		 * nothing has asked for one yet.
 		 */
 		NSUInteger store = [attachment storeAction];
 
@@ -9111,6 +9116,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			    zero, extent, why, n) == 0;
 		});
 		work->note = strdup("multisample resolve");
+		work->blitTarget = to;
 		work->pass = _pass;
 		[_commandBuffer recordWork:work];
 		[work release];
@@ -9149,10 +9155,17 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 
 - (void)record:(BOOL (^)(char *why, size_t size))step note:(const char *)note
 {
+	[self record:step note:note target:nil];
+}
+
+/* target: the texture the step writes, so -commit writes it back when it is a copied surface */
+- (void)record:(BOOL (^)(char *why, size_t size))step note:(const char *)note target:(id)target
+{
 	RedwoodMetalWork *work = [[RedwoodMetalWork alloc] init];
 
 	work->note = note != NULL ? strdup(note) : NULL;
 	work->blit = Block_copy(step);
+	work->blitTarget = target;
 	[_commandBuffer recordWork:work];
 	[work release];
 }
@@ -9187,7 +9200,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		return mesa.texture_copy([destination mesaTexture], (unsigned)destinationLevel,
 		    (unsigned)destinationSlice, to, [source mesaTexture], (unsigned)sourceLevel,
 		    (unsigned)sourceSlice, from, extent, why, size) == 0;
-	} note:note];
+	} note:note target:destination];
 }
 
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice
@@ -9254,7 +9267,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		return mesa.texture_write([destination mesaTexture], (unsigned)destinationLevel,
 		    (unsigned)destinationSlice, to, extent,
 		    (const char *)[source contents] + sourceOffset, sourceBytesPerRow, why, n) == 0;
-	} note:"buffer to texture"];
+	} note:"buffer to texture" target:destination];
 }
 
 - (void)copyFromBuffer:(id)source sourceOffset:(NSUInteger)sourceOffset
@@ -9323,7 +9336,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(NSUIntege
 	}
 	[self record:^BOOL(char *why, size_t n) {
 		return mesa.texture_mipmaps([texture mesaTexture], why, n) == 0;
-	} note:"mipmaps"];
+	} note:"mipmaps" target:texture];
 }
 
 /* ordering and residency hints: everything here is in order and resident already */
