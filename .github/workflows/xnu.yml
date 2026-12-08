@@ -52,7 +52,7 @@ jobs:
   # job: it does not touch the kernel build, and its failure does not fail the run (checked in WSL afterwards).
   drgmetal:
     if: ${{ inputs.xnu == '12377' }}
-    runs-on: macos-26
+    runs-on: macos-26-intel  # x64, same Xcode 26.5 17F42; arm64 macos-26 had no capacity (run 48180130187, 4 attempts)
     continue-on-error: true
     timeout-minutes: 30
     steps:
