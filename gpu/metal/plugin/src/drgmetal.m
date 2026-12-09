@@ -2308,11 +2308,58 @@ rw_lookup_note(const char *how, id name, id f, id values, NSError *error)
 	}
 }
 
+/*
+ * iOS 27: a specialisation Metal cannot make comes back nil, so the generic function goes out
+ * with the values tied to it, and the pipeline specialises it (rw_fc_collect -> libDrgAir
+ * apply_function_constants). Why Metal says nil: -[_MTLLibrary newFunctionWithName:constantValues:
+ * functionCache:specializedName:error:] (0x1a5c7b550) takes -newFunctionWithName: and, when that
+ * -needsFunctionConstantValues, asks -[_MTLFunctionInternal newSpecializedFunctionWithDescriptor:
+ * destinationArchive:functionCache:sync:compilerTask:completionHandler:] (0x1a5b164c0), which sends
+ * -specializedFunctionHash:requestData:airScript:constants:specializedName:privateFunctions:
+ * completionHandler: to [device compiler] (0x1a5b16604/0x1a5b16664). _MTLDevice's -compiler is
+ * nil here, the send answers 0, and the function returns nil without running the handler.
+ * MercuryPosterExtension makes its celosia shaders this way (18 calls; constants by index).
+ * The values are COPIED before tying (Metal's own descriptor does the same, and rw_fc_copy_hook
+ * carries the setter record), so a caller that reuses its values object for the next variant
+ * does not change this function's.
+ */
+static id
+rw_fc_generic_fallback(id library, id name, id values, NSError **error)
+{
+	id f, mine;
+
+	if (![name isKindOfClass:[NSString class]]) {
+		return nil;
+	}
+	f = [library newFunctionWithName:name];   /* +1, as the method it stands in for */
+	if (f == nil) {
+		return nil;
+	}
+	if (error != NULL) {
+		*error = nil;
+	}
+	if (values != nil) {
+		mine = [values copy];
+		rw_fc_tie(f, mine);
+		[mine release];
+	}
+	RW_ONCE('I', "FUNC", "a specialisation Metal could not make (no compiler on this device) is "
+		"served as the generic function with its constants tied; the pipeline specialises it "
+		"(first: %s)\n", [name isKindOfClass:[NSString class]] ? [name UTF8String] : "?");
+	return f;
+}
+
 static id
 rw_lib_name_values_hook(id self, SEL sel, id name, id values, NSError **error)
 {
 	id f = rw_lib_name_values(self, sel, name, values, error);
 
+	if (f == nil) {
+		f = rw_fc_generic_fallback(self, name, values, error);
+		rw_lookup_note("name+values (generic + tied values)", name, f, values,
+		    f == nil && error != NULL ? *error : nil);
+		return f;
+	}
 	rw_fc_tie(f, values);
 	rw_lookup_note("name+values", name, f, values, f == nil && error != NULL ? *error : nil);
 	return f;
@@ -2361,6 +2408,20 @@ rw_lib_descriptor_hook(id self, SEL sel, id descriptor, NSError **error)
 	id values = [descriptor respondsToSelector:@selector(constantValues)]
 		    ? [descriptor constantValues] : nil;
 
+	/* iOS 27: -[_MTLLibrary newFunctionWithDescriptor:error:] -> ...destinationArchive:error:
+	 * (0x1a5b7be70) -> -newSpecializedFunctionWithDescriptorInternal:destinationArchive:
+	 * functionCache:error: (0x1a5b485a8), which takes -newFunctionWithName:[descriptor name] and
+	 * ALWAYS asks it -newSpecializedFunctionWithDescriptor:..., the compiler road that answers nil
+	 * here (see rw_fc_generic_fallback). MercuryPosterExtension's celosia shaders come this way
+	 * (4 calls, MTLFunctionDescriptor -setName: / -setConstantValues:). */
+	if (f == nil) {
+		f = rw_fc_generic_fallback(self, [descriptor respondsToSelector:@selector(name)] ?
+		    [descriptor name] : nil, values, error);
+		rw_lookup_note("descriptor (generic + tied values)",
+		    [descriptor respondsToSelector:@selector(name)] ? [descriptor name] : nil, f, values,
+		    f == nil && error != NULL ? *error : nil);
+		return f;
+	}
 	rw_fc_tie(f, values);
 	rw_lookup_note("descriptor", [descriptor respondsToSelector:@selector(name)] ?
 	    [descriptor name] : nil, f, values, f == nil && error != NULL ? *error : nil);
@@ -4647,6 +4708,35 @@ rm_offered(const char *process, char *why, size_t why_size)
 		"with a real struct because Apple's own answer here is a NULL this driver does "
 		"not get to decline\n", _target.name);
 	return &_target;
+}
+
+/*
+ * Binary archives: declined, with an error, before Metal's own loader runs.
+ *
+ * Boot #29 (logs/klog-boot29.txt): every MercuryPosterExtension died on signal 6 with
+ *   -[_MTLBinaryArchive initWithOptions:device:url:error:] -> loadFromURL:error: ->
+ *   +deserializeBinaryArchiveHeader:fileData:linkResolver:device: ->
+ *   +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] (iOS 27 0x1a5b345a4) ->
+ *   MTLReportFailure -> abort.
+ * That loader asks the device -targetDeviceArchitecture; `_MTLDevice`'s answer is `mov x0, #0; ret`
+ * (0x1a5c3880c), and on nil it calls MTLReportFailure (line 700, 0x1a5ce2970), which aborts.
+ * Its slices are AGX machine code keyed by cpuType 0x01000013 + an AGX subType
+ * (-[AGXA13FamilyDevice targetDeviceArchitecture], 0x18c1460c4): nothing in one can run here.
+ *
+ * Mercury handles a nil archive (scratch/merc disassembly): both calls
+ * (0x100024db0, 0x1000e0b54: newBinaryArchiveWithDescriptor:error:) test the result, and on nil
+ * Swift throws, the catch logs ("Celosia unable to create MTLBinaryArchive. Error: %s") and the
+ * pipeline is made without archives (0x1000e0db0 x28 = 0 -> MTLRenderPipelineDescriptor,
+ * 0x1000e0e28 cbz x28 skips setBinaryArchives:). Its shaders then come from default.metallib
+ * through -newRenderPipelineStateWithDescriptor: and AIR, as for every other client.
+ */
+- (id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error
+{
+	(void)descriptor;
+	RW_ONCE('I', "DEV", "a binary archive was asked for; declined (its slices are AGX code, and "
+		"Metal's loader aborts on a device without an AGX targetDeviceArchitecture)\n");
+	return [self fail:error with:@"DrgMetal: binary archives are not supported (no AGX slices "
+		@"can run on this GPU)"];
 }
 
 /* The two buffer entry points of MTLDevice that nothing in the chain answers. Anything

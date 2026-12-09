@@ -284,15 +284,20 @@ loaded_texture(struct rwa_device *dev, const struct fmt *f, unsigned seed)
    return t;
 }
 
-static void
+/* returns an FNV-1a hash of the read-back drawable (0 when the frame failed) */
+static uint64_t
 frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, size_t fsize,
-      const struct fmt *cf, unsigned samples, unsigned secondary, struct rwa_texture *const tex[12])
+      const struct fmt *cf, unsigned samples, unsigned secondary, unsigned by_index,
+      struct rwa_texture *const tex[12])
 {
    char why[WHY] = "";
    char tag[96];
-   snprintf(tag, sizeof(tag), "frame %s x%u secondary %u", cf->name, samples, secondary);
+   /* by_index: as DrgMetal passes Metal's indexed storage (MercuryPosterExtension sets its
+    * constants with -setConstantValue:type:atIndex:): the index only, no name */
+   snprintf(tag, sizeof(tag), "frame %s x%u secondary %u by %s", cf->name, samples, secondary,
+            by_index ? "index" : "name");
    const struct rwa_function_constant fc[2] = {
-      { 0, "hasSecondaryTextures", secondary }, { 1, "isiPad", 0 },
+      { 0, by_index ? NULL : "hasSecondaryTextures", secondary }, { 1, by_index ? NULL : "isiPad", 0 },
    };
    struct rwa_render_shape shape = {
       .color_count = 1, .depth_format = MTL_DEPTH32F, .sample_count = samples,
@@ -305,7 +310,7 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
                                             "celosia::fragmentShader", &shape, &info, why, sizeof(why));
    check(r != NULL, "%s: rwa_render_create: %s", tag, why);
    if (!r)
-      return;
+      return 0;
    printf("%s: pipeline made (vertex buffers %u, fragment buffers %u, fragment textures %u, "
           "generated vertex stage %u)\n", tag, info.vertex_buffers, info.fragment_buffers,
           info.fragment_textures, info.generated_vertex_stage);
@@ -383,7 +388,7 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    struct rwa_depth_stencil *dst = rwa_depth_stencil_create(dev, &dss, why, sizeof(why));
    check(dst != NULL, "%s: rwa_depth_stencil_create: %s", tag, why);
    if (!color || !depth || !dst)
-      return;
+      return 0;
 
    const float clear[4] = { 0, 0, 1, 0 };
    const float clear_depth = 1.0f;
@@ -402,7 +407,7 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    int rc = rwa_render_draw(r, &d, why, sizeof(why));
    check(rc == 0, "%s: rwa_render_draw: %s", tag, why);
    if (rc != 0)
-      return;
+      return 0;
 
    /* the drawable: a one-sample texture of the same format, a sentinel first, then the resolve
     * (or, one sample, the copy -endEncoding makes into it) */
@@ -413,7 +418,7 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    struct rwa_texture *out = rwa_texture_create(dev, &rs, why, sizeof(why));
    check(out != NULL, "%s: drawable: %s", tag, why);
    if (!out)
-      return;
+      return 0;
    static uint8_t px[TW * TH * 8];
    const float sent[4] = { 0.25f, 0.5f, 0.75f, 0.375f };
    for (unsigned p = 0; p < TW * TH; p++)
@@ -459,7 +464,12 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    rwa_texture_destroy(color);
    rwa_texture_destroy(depth);
    rwa_depth_stencil_destroy(dst);
+   uint64_t h = 1469598103934665603ull;
+   for (unsigned i = 0; i < TW * TH * cf->bytes; i++)
+      h = (h ^ px[i]) * 1099511628211ull;
+   printf("%s: drawable hash %016llx\n", tag, (unsigned long long)h);
    rwa_render_destroy(r);
+   return h;
 }
 
 int
@@ -506,6 +516,24 @@ main(int argc, char **argv)
       return 2;
    }
 
+   /* The modules' own constant tables (air.function_constants), as apply_function_constants
+    * matches them: a constant given by index only (DrgMetal from Metal's indexed storage, as
+    * MercuryPosterExtension sets them) matches the entry with that index. */
+   for (unsigned m = 0; m < 2; m++) {
+      struct air_constant_value *cv = NULL;
+      unsigned n = air_module_function_constants(NULL, m ? fbc : vbc, m ? fsize : vsize, &cv);
+      printf("constants of celosia::%s: %u\n", m ? "fragmentShader" : "vertexShader", n);
+      for (unsigned i = 0; i < n; i++) {
+         printf("  index %u name %s\n", cv[i].index, cv[i].name ? cv[i].name : "(none)");
+         if (cv[i].name && !strcmp(cv[i].name, "hasSecondaryTextures"))
+            check(cv[i].index == 0, "hasSecondaryTextures is index %u, not 0", cv[i].index);
+         if (cv[i].name && !strcmp(cv[i].name, "isiPad"))
+            check(cv[i].index == 1, "isiPad is index %u, not 1", cv[i].index);
+      }
+      if (m == 1)
+         check(n == 2, "celosia::fragmentShader has %u constants, not 2", n);
+   }
+
    unsigned cfs[8], ncf = 0, sams[4], nsam = 0;
    for (const char *a = argc > 2 ? argv[2] : "80,115"; a && *a && ncf < 8; a = strchr(a, ',') ? strchr(a, ',') + 1 : NULL)
       cfs[ncf++] = (unsigned)strtoul(a, NULL, 0);
@@ -540,9 +568,19 @@ main(int argc, char **argv)
          failed++;
          continue;
       }
-      for (unsigned s = 0; s < nsam; s++)
+      for (unsigned s = 0; s < nsam; s++) {
+         uint64_t h[2][2];
          for (unsigned sec = 0; sec < 2; sec++)
-            frame(dev, vbc, vsize, fbc, fsize, cf, sams[s], sec, tex);
+            for (unsigned bi = 0; bi < 2; bi++)
+               h[sec][bi] = frame(dev, vbc, vsize, fbc, fsize, cf, sams[s], sec, bi, tex);
+         for (unsigned sec = 0; sec < 2; sec++)
+            check(h[sec][0] != 0 && h[sec][0] == h[sec][1],
+                  "frame %s x%u secondary %u: constants by index drew %016llx, by name %016llx",
+                  cf->name, sams[s], sec, (unsigned long long)h[sec][1], (unsigned long long)h[sec][0]);
+         printf("frame %s x%u: secondary 0 vs 1 %s (by name %016llx / %016llx)\n", cf->name, sams[s],
+                h[0][0] != h[1][0] ? "DIFFER (the constant takes effect)" : "are the same",
+                (unsigned long long)h[0][0], (unsigned long long)h[1][0]);
+      }
    }
    printf("celosia: %u of %u checks failed\n", failed, checks);
    rwa_device_close(dev);
