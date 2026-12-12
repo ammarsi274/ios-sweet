@@ -1096,4 +1096,16 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
    }
 """, "fdk_widen_image16_instr")
 
+# 25. (boot #36, 2026-12-12) MTLTextureUsage bits above 0xff: Apple's private ones. QuartzCore's
+#     CA::OGL::MetalContext::create_surface_with_properties ORs 0x10000 (its flag bit 23) and 0x4000 (bit 25) into
+#     the usage of its surface textures; the library refused them ("usage bits 0x10000 are not MTLTextureUsage's",
+#     x4820 in backboardd), so every such surface was nil ("Failed to allocate WxH surface texture.", x7086, up to
+#     1152x2496): the missing wallpaper and layers. The binding is decided by the public bits only, as before.
+patch(am, """   unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
+                    RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW;
+""", """   unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
+                    RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW |
+                    0xffffff00u;   /* step 25: Apple's private bits (QuartzCore 0x10000, 0x4000) */
+""", "step 25: Apple's private bits")
+
 print("air integrated into", mesa)

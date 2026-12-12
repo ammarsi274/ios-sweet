@@ -106,6 +106,7 @@ struct kobj {
 
 #define NDEV 4
 #define NLAST 16
+#define NREV 32
 static struct kdev {
 	int used;
 	int fd;			/* placeholder descriptor */
@@ -114,6 +115,10 @@ static struct kdev {
 	struct kobj *objs;
 	uint32_t nobjs, cap;
 	struct { uint32_t ctx, ts, used; } last[NLAST];	/* each context's last submitted timestamp */
+	struct krev {		/* contexts by the id the driver knows (see revive) */
+		uint32_t user, kern, flags, base, last, revivals;
+		uint8_t used;
+	} rev[NREV];
 } devs[NDEV];
 
 static unsigned long seen_req[64];
@@ -169,13 +174,24 @@ void kgsl_ios_readback(int mode)
  * All end with dsb sy. Imported IOSurfaces are not touched before a submit
  * (they can be big render targets): they get one clean+invalidate when they
  * are imported and one after the GPU wrote them (kgsl_ios_cpu_sync).
- * Default since root r25: FLUSH_ALL (boot #55: the only mode without a GPU
- * fault, 200 back-to-back frames OK, drg/BOOTLOG.md).
+ * Default since root r25 was FLUSH_ALL (boot #55, Nokia's GLES blob: the only
+ * mode without a GPU fault, 200 back-to-back frames OK, drg/BOOTLOG.md).
+ * Default since boot #37 (2026-12-12): FLUSH_IBS. Boot #36 (Mesa, iOS 27):
+ * DrgMetal's PERF in backboardd gave 15-67 ms a draw, nearly all of it inside
+ * Gallium, and dc civac costs 0.36 ms a MiB on this CPU (TWRP, b43-flushcost:
+ * the same for KGSL write-combined objects and cached memory), paid for every
+ * live object on every submit. DrgGPU maps GPU objects write-combined (pmap
+ * keeps the WIMG of managed pages), Mesa sub-allocates its rings 64-byte
+ * aligned, and boot #36 still faulted once under FLUSH_ALL. The file
+ * FLUSH_ALL_FILE, if a process can open it, brings FLUSH_ALL back without a
+ * rebuild (first kgsl_open of the process; kgsl_ios_flush overrides it).
  */
-static int opt_flush = KGSL_IOS_FLUSH_ALL;
+static int opt_flush = KGSL_IOS_FLUSH_IBS, flush_chosen, flush_file_checked;
+#define FLUSH_ALL_FILE "/private/var/db/drgkgsl-flush-all"
 void kgsl_ios_flush(int mode)
 {
 	opt_flush = mode;
+	flush_chosen = 1;
 }
 
 int kgsl_ios_flush_mode(void)
@@ -330,6 +346,15 @@ static struct kdev *dev_of(int fd)
 static int kgsl_open_unlocked(int flags)
 {
 	struct kdev *d = 0;
+	if (!flush_file_checked) {
+		flush_file_checked = 1;
+		int ff = flush_chosen ? -1 : host_open(FLUSH_ALL_FILE, 0, 0);
+		if (ff >= 0) {
+			host_close(ff);
+			opt_flush = KGSL_IOS_FLUSH_ALL;
+			host_log("drgles: %s exists: every live object is cleaned before each submit\n", FLUSH_ALL_FILE);
+		}
+	}
 	for (int i = 0; i < NDEV && !d; i++)
 		if (!devs[i].used)
 			d = &devs[i];
@@ -381,6 +406,7 @@ static int kgsl_open_unlocked(int flags)
 	d->objs = 0;
 	d->nobjs = d->cap = 0;
 	memset(d->last, 0, sizeof(d->last));	/* a reused slot: no context of the old connection */
+	memset(d->rev, 0, sizeof(d->rev));
 	return fd;
 }
 
@@ -525,9 +551,94 @@ static long gpuobj_info(struct kdev *d, struct gpuobj_info *gi)
 	return 0;
 }
 
+/*
+ * Revived contexts (boot #36, 2026-12-12). One GPU fault (an SMMU translation fault in an IB1) made
+ * DrgGPU's recovery mark every context with work in flight faulted, and a faulted context refuses
+ * every later submit and wait (KGSL invalidates the guilty context). freedreno does not make a new
+ * one, so backboardd's rendering stopped for good: 288+ "GPU_COMMAND failed" and 252 "wait-timestamp
+ * failed" in its log, and DrgMetal's "THE GPU DID NOT FINISH" for each command buffer after.
+ * Now a submit refused that way makes a new kernel context with the same flags and goes on there;
+ * the driver keeps its id. Timestamps stay one increasing series for the driver: kernel timestamp
+ * t of the new context is driver timestamp base + t, base being the last one the driver was given.
+ * Anything at or below base was in the dead context: dropped by the recovery, so done.
+ * A context made before its device's table filled up is not revived (logged).
+ */
+static struct krev *rev_find(struct kdev *d, uint32_t ctx)
+{
+	for (int i = 0; i < NREV; i++)
+		if (d->rev[i].used && d->rev[i].user == ctx)
+			return &d->rev[i];
+	return 0;
+}
+
+static void rev_add(struct kdev *d, uint32_t ctx, uint32_t flags)
+{
+	for (int i = 0; i < NREV; i++)
+		if (!d->rev[i].used) {
+			d->rev[i] = (struct krev){ ctx, ctx, flags, 0, 0, 0, 1 };
+			return;
+		}
+	host_log("drgles: more than %d contexts; context %u will not be revived after a GPU fault\n", NREV, ctx);
+}
+
+/* 1: (ctx, ts) is kernel (*kctx, *kts); 0: it was in a context a GPU recovery dropped, so it is done */
+static int ts_xlate(struct kdev *d, uint32_t ctx, uint32_t ts, uint32_t *kctx, uint32_t *kts)
+{
+	struct krev *r = rev_find(d, ctx);
+	*kctx = ctx;
+	*kts = ts;
+	if (!r || !r->revivals)
+		return 1;
+	if ((int32_t)(ts - r->base) <= 0)
+		return 0;
+	*kctx = r->kern;
+	*kts = ts - r->base;
+	return 1;
+}
+
+/* a wait on the driver's (ctx, ts); one in a context a recovery dropped has nothing left to wait for */
+static int wait_ts(struct kdev *d, uint32_t ctx, uint32_t ts, uint32_t ms)
+{
+	uint32_t kc, kt;
+	host_lock();
+	int live = ts_xlate(d, ctx, ts, &kc, &kt);
+	host_unlock();
+	if (!live)
+		return 0;
+	uint64_t in[3] = { kc, kt, ms };
+	int rc = call(d, DRGPU_UC_WAIT, in, 3, 0, 0, 0, 0, 0, 0);
+	return rc == -E_DEADLK ? 0 : rc;	/* its work was dropped by a GPU recovery */
+}
+
+static int revive(struct kdev *d, uint32_t ctx)
+{
+	struct krev *r = rev_find(d, ctx);
+	if (!r)
+		return -E_DEADLK;
+	uint64_t in[1] = { r->flags }, out[1] = { 0 };
+	int rc = call(d, DRGPU_UC_CTX_CREATE, in, 1, 0, 0, out, 1, 0, 0);
+	if (rc) {
+		host_log("drgles: context %u: no new kernel context after a GPU fault (%d)\n", ctx, rc);
+		return -E_DEADLK;
+	}
+	if (r->kern != r->user) {	/* a revived context faulted again: its kernel context goes (the first one is
+					 * kept until the driver destroys it, so the kernel never hands its id out again) */
+		uint64_t din[1] = { r->kern };
+		(void)call(d, DRGPU_UC_CTX_DESTROY, din, 1, 0, 0, 0, 0, 0, 0);
+	}
+	r->kern = (uint32_t)out[0];
+	r->base = r->last;
+	r->revivals++;
+	host_log("drgles: context %u lost its work to a GPU fault; it goes on as kernel context %u after timestamp %u "
+		 "(revival %u)\n", ctx, r->kern, r->base, r->revivals);
+	return 0;
+}
+
 /* the memstore's eop of ctx (kgsl_devmemstore: 40-byte entries, eop at +8) has reached ts */
 static int ms_retired(struct kdev *d, uint32_t ctx, uint32_t ts)
 {
+	if (!ts_xlate(d, ctx, ts, &ctx, &ts))
+		return 1;
 	if (!d->memstore) {
 		uint64_t out[2] = { 0 };
 		if (call(d, DRGPU_UC_MEMSTORE, 0, 0, 0, 0, out, 2, 0, 0))
@@ -576,9 +687,12 @@ static long gpuobj_free(struct kdev *d, struct gpuobj_free *f)
 			o->freed = 1;
 			return 0;
 		}
-		in[1] = 1;
-		in[2] = ev.context_id;
-		in[3] = ev.timestamp;
+		uint32_t kc, kt;
+		if (ts_xlate(d, ev.context_id, ev.timestamp, &kc, &kt)) {	/* else: dropped, so free now */
+			in[1] = 1;
+			in[2] = kc;
+			in[3] = kt;
+		}
 	}
 	int rc = call(d, DRGPU_UC_OBJ_FREE, in, 4, 0, 0, 0, 0, 0, 0);
 	if (rc)
@@ -745,8 +859,7 @@ static int kgsl_ios_cpu_sync_unlocked(void)
 		for (int i = 0; i < NLAST; i++) {
 			if (!d->last[i].used)
 				continue;
-			uint64_t in[3] = { d->last[i].ctx, d->last[i].ts, 2000 };
-			int rc = call(d, DRGPU_UC_WAIT, in, 3, 0, 0, 0, 0, 0, 0);
+			int rc = wait_ts(d, d->last[i].ctx, d->last[i].ts, 2000);
 			if (rc && !err) {
 				err = rc;
 				host_log("drgles: CPU sync: wait for context %u timestamp %u: %d\n", d->last[i].ctx,
@@ -817,8 +930,7 @@ static long gpu_command(struct kdev *d, struct gpu_command *c)
 			return -E_INVAL;
 		}
 		memcpy(&ts, (const void *)(uintptr_t)sp.priv, sizeof(ts));
-		uint64_t in[3] = { ts.context_id, ts.timestamp, 10000 };
-		int rc = call(d, DRGPU_UC_WAIT, in, 3, 0, 0, 0, 0, 0, 0);
+		int rc = wait_ts(d, ts.context_id, ts.timestamp, 10000);
 		if (rc)
 			return rc;
 	}
@@ -859,7 +971,8 @@ static long gpu_command(struct kdev *d, struct gpu_command *c)
 		sink = s;	/* keeps the reads */
 		(void)sink;
 	}
-	uint64_t in[3] = { c->context_id, c->flags, c->timestamp }, out[1] = { 0 };
+	struct krev *rv = rev_find(d, c->context_id);
+	uint64_t in[3] = { rv ? rv->kern : c->context_id, c->flags, c->timestamp }, out[1] = { 0 };
 	/*
 	 * Boot #51 (research/reports/gpu-fault.md): the GPU read the newest lines
 	 * of each IB as zeros. Clean and invalidate every IB's lines to the point
@@ -891,9 +1004,15 @@ static long gpu_command(struct kdev *d, struct gpu_command *c)
 		gpu_faulted = 1;
 		host_log("drgles: context %u invalidated by a GPU fault\n", c->context_id);
 	}
+	if (rc == -E_DEADLK && rv && revive(d, c->context_id) == 0) {
+		in[0] = rv->kern;
+		rc = call(d, DRGPU_UC_SUBMIT, in, 3, n ? ibs : 0, n * sizeof(ibs[0]), out, 1, 0, 0);
+	}
 	if (rc)
 		return rc;
-	c->timestamp = (uint32_t)out[0];
+	c->timestamp = (uint32_t)out[0] + (rv ? rv->base : 0);
+	if (rv)
+		rv->last = c->timestamp;
 	last_set(d, c->context_id, c->timestamp);
 	return 0;
 }
@@ -947,8 +1066,7 @@ static int fence_new(struct kdev *d, const uint32_t *ctx, const uint32_t *ts, in
 static long fence_wait(struct kfence *f, int timeout_ms)
 {
 	for (int k = 0; k < f->n; k++) {
-		uint64_t in[3] = { f->ctx[k], f->ts[k], timeout_ms < 0 ? 10000u : (uint32_t)timeout_ms };
-		int rc = call(f->d, DRGPU_UC_WAIT, in, 3, 0, 0, 0, 0, 0, 0);
+		int rc = wait_ts(f->d, f->ctx[k], f->ts[k], timeout_ms < 0 ? 10000u : (uint32_t)timeout_ms);
 		if (rc)
 			return rc == -E_TIMEDOUT || rc == -E_BUSY ? -62 /* ETIME, as sync_file */ : rc;
 	}
@@ -1066,15 +1184,24 @@ static long ioctl_(int fd, unsigned long req, void *arg)
 		struct drawctxt_create *c = arg;
 		uint64_t in[1] = { c->flags }, out[1] = { 0 };
 		int rc = call(d, DRGPU_UC_CTX_CREATE, in, 1, 0, 0, out, 1, 0, 0);
-		if (!rc)
+		if (!rc) {
 			c->drawctxt_id = (uint32_t)out[0];
+			rev_add(d, c->drawctxt_id, c->flags);
+		}
 		return rc;
 	}
 	case 0x14: {	/* DRAWCTXT_DESTROY */
 		uint64_t in[1] = { ((struct drawctxt_destroy *)arg)->drawctxt_id };
+		struct krev *r = rev_find(d, (uint32_t)in[0]);
+		if (r && r->kern != r->user) {	/* its revived kernel context first */
+			uint64_t kin[1] = { r->kern };
+			(void)call(d, DRGPU_UC_CTX_DESTROY, kin, 1, 0, 0, 0, 0, 0, 0);
+		}
 		int rc = call(d, DRGPU_UC_CTX_DESTROY, in, 1, 0, 0, 0, 0, 0, 0);
 		if (!rc)
 			last_drop(d, (uint32_t)in[0]);	/* DrgGPU waited for its work */
+		if (r)
+			r->used = 0;
 		return rc;
 	}
 	case 0x40: {	/* SYNCSOURCE_CREATE */
@@ -1092,8 +1219,7 @@ static long ioctl_(int fd, unsigned long req, void *arg)
 	}
 	case 0x07: {	/* DEVICE_WAITTIMESTAMP_CTXTID: {context, timestamp, timeout ms} (EGLImage path, TWRP) */
 		const uint32_t *w = arg;
-		uint64_t in[3] = { w[0], w[1], w[2] };
-		return call(d, DRGPU_UC_WAIT, in, 3, 0, 0, 0, 0, 0, 0);
+		return wait_ts(d, w[0], w[1], w[2]);
 	}
 	case 0x45:	/* GPUOBJ_ALLOC */
 		return gpuobj_alloc(d, arg);
@@ -1133,8 +1259,7 @@ long kgsl_ioctl(int fd, unsigned long req, void *arg)
 long kgsl_cap_wait(int fd, uint32_t ctx, uint32_t ts, uint32_t timeout_ms)
 {
 	struct kdev *d = dev_of(fd);
-	uint64_t in[3] = { ctx, ts, timeout_ms };
-	return d ? call(d, DRGPU_UC_WAIT, in, 3, 0, 0, 0, 0, 0, 0) : -E_INVAL;
+	return d ? wait_ts(d, ctx, ts, timeout_ms) : -E_INVAL;
 }
 
 static void *mmap_(void *addr, size_t len, int prot, int flags, int fd, long off, int *err)

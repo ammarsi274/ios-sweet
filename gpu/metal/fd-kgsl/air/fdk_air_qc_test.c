@@ -18,6 +18,13 @@
  *       Bytes the CPU wrote through the buffer must come back through the texture, and texels written to
  *       the texture must be in the buffer: one memory.
  *
+ *   air_qc_test --surf
+ *       Boot #36 (2026-12-12): QuartzCore's surface textures (BGRA8Unorm, the sizes backboardd logged as "Failed to
+ *       allocate") with its private usage bits 0x10000 / 0x4000 (fdk-air-integrate.py step 25), and RGBA16Float
+ *       textures over buffers at the rows CoreAnimation asked for (256-aligned) and at 1024-aligned rows (the
+ *       answer DrgMetal gives from boot #37, scratch/b43-drgmetal.py): which ones this library lays, and that
+ *       the laid ones are one memory with their buffer.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
@@ -38,6 +45,8 @@
 #define WHY 1024
 #define MTL_BGRA8 80
 #define MTL_RGBA8 70
+#define MTL_BGRA8 80
+#define MTL_RGBA16F 115
 #define MTL_TEX_2D 2
 
 static void *
@@ -213,18 +222,29 @@ compile_all(const char *libpath, const char *listpath, const char *fcarg)
 }
 
 static int
+tfb_case_fmt(struct rwa_device *dev, unsigned fmt, unsigned cpp, size_t bufsize, unsigned w, unsigned h,
+             size_t offset, size_t row);
+
+static int
 tfb_case(struct rwa_device *dev, unsigned w, unsigned h, size_t offset, size_t row)
 {
+   return tfb_case_fmt(dev, MTL_RGBA8, 4, 16384, w, h, offset, row);
+}
+
+static int
+tfb_case_fmt(struct rwa_device *dev, unsigned fmt, unsigned cpp, size_t bufsize, unsigned w, unsigned h,
+             size_t offset, size_t row)
+{
    char why[WHY] = "";
-   struct rwa_buffer *buf = rwa_buffer_create(dev, 16384, why, sizeof(why));
+   struct rwa_buffer *buf = rwa_buffer_create(dev, bufsize, why, sizeof(why));
    if (!buf) {
       printf("tfb %ux%u: buffer: %s\n", w, h, why);
       return 1;
    }
    uint8_t *m = rwa_buffer_map(buf);
-   for (unsigned i = 0; i < 16384; i++)
+   for (size_t i = 0; i < bufsize; i++)
       m[i] = (uint8_t)(i * 7 + 3);
-   struct rwa_texture_shape shape = { .pixel_format = MTL_RGBA8, .type = MTL_TEX_2D, .width = w, .height = h,
+   struct rwa_texture_shape shape = { .pixel_format = fmt, .type = MTL_TEX_2D, .width = w, .height = h,
                                       .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1,
                                       .usage = 1 };
    struct rwa_texture *t = rwa_texture_from_buffer(buf, &shape, offset, row, why, sizeof(why));
@@ -234,27 +254,27 @@ tfb_case(struct rwa_device *dev, unsigned w, unsigned h, size_t offset, size_t r
       return 1;
    }
    int bad = 0;
-   uint8_t *px = malloc((size_t)w * h * 4);
+   uint8_t *px = malloc((size_t)w * h * cpp);
    unsigned origin[3] = { 0, 0, 0 }, size[3] = { w, h, 1 };
-   if (rwa_texture_read(t, 0, 0, origin, size, px, (size_t)w * 4, why, sizeof(why))) {
+   if (rwa_texture_read(t, 0, 0, origin, size, px, (size_t)w * cpp, why, sizeof(why))) {
       printf("tfb %ux%u: read: %s\n", w, h, why);
       bad = 1;
    } else {
       for (unsigned y = 0; y < h && !bad; y++)
-         if (memcmp(px + (size_t)y * w * 4, m + offset + y * row, (size_t)w * 4)) {
+         if (memcmp(px + (size_t)y * w * cpp, m + offset + y * row, (size_t)w * cpp)) {
             printf("tfb %ux%u: row %u read through the texture differs from the buffer\n", w, h, y);
             bad = 1;
          }
    }
-   for (unsigned i = 0; i < w * h * 4; i++)
-      px[i] = (uint8_t)(255 - i);
-   if (!bad && rwa_texture_write(t, 0, 0, origin, size, px, (size_t)w * 4, why, sizeof(why))) {
+   for (unsigned i = 0; i < w * h * cpp; i++)
+      px[i] = (uint8_t)(255 - i);   /* (16-bit floats: any bit pattern is kept as is) */
+   if (!bad && rwa_texture_write(t, 0, 0, origin, size, px, (size_t)w * cpp, why, sizeof(why))) {
       printf("tfb %ux%u: write: %s\n", w, h, why);
       bad = 1;
    }
    m = rwa_buffer_map(buf);
    for (unsigned y = 0; y < h && !bad; y++)
-      if (memcmp(px + (size_t)y * w * 4, m + offset + y * row, (size_t)w * 4)) {
+      if (memcmp(px + (size_t)y * w * cpp, m + offset + y * row, (size_t)w * cpp)) {
          printf("tfb %ux%u: row %u written to the texture is not in the buffer\n", w, h, y);
          bad = 1;
       }
@@ -282,6 +302,46 @@ tfb(void)
    return bad;
 }
 
+static int
+surf(void)
+{
+   char why[WHY] = "";
+   struct rwa_device *dev = rwa_device_open(why, sizeof(why));
+   if (!dev) {
+      printf("no device: %s\n", why);
+      return 2;
+   }
+   static const unsigned sizes[][2] = { { 128, 64 }, { 128, 320 }, { 256, 320 }, { 576, 256 }, { 1152, 2496 } };
+   static const unsigned usages[] = { 0x5, 0x10005, 0x14005, 0x10001, 0x10000 };
+   int bad = 0;
+   for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+      for (unsigned u = 0; u < sizeof(usages) / sizeof(usages[0]); u++) {
+         struct rwa_texture_shape shape = { .pixel_format = MTL_BGRA8, .type = MTL_TEX_2D,
+                                            .width = sizes[i][0], .height = sizes[i][1], .depth = 1,
+                                            .array_length = 1, .mip_levels = 1, .sample_count = 1,
+                                            .usage = usages[u] };
+         why[0] = 0;
+         struct rwa_texture *t = rwa_texture_create(dev, &shape, why, sizeof(why));
+         printf("surf %ux%u BGRA8Unorm usage %#x: %s%s\n", sizes[i][0], sizes[i][1], usages[u],
+                t ? "made" : "REFUSED: ", t ? "" : why);
+         bad |= !t;
+         if (t)
+            rwa_texture_destroy(t);
+      }
+   /* RGBA16Float over a buffer: the rows CoreAnimation asked for in boot #36 (expected refused before boot #37's
+    * DrgMetal), then the same textures at rows of 1024-byte multiples (must be laid and be one memory) */
+   int ca = 0;
+   ca |= tfb_case_fmt(dev, MTL_RGBA16F, 8, 8601600, 975, 1083, 0, 7936);
+   ca |= tfb_case_fmt(dev, MTL_RGBA16F, 8, 425984, 96, 543, 0, 768);
+   printf("(the two above: CoreAnimation's boot #36 rows, %s)\n", ca ? "refused or failed" : "laid");
+   bad |= tfb_case_fmt(dev, MTL_RGBA16F, 8, 8192 * 1083, 975, 1083, 0, 8192);
+   bad |= tfb_case_fmt(dev, MTL_RGBA16F, 8, 1024 * 543, 96, 543, 0, 1024);
+   bad |= tfb_case_fmt(dev, MTL_RGBA16F, 8, 8192 * 1083, 909, 1083, 0, 8192);
+   rwa_device_close(dev);
+   printf("SUMMARY surf: %s\n", bad ? "FAIL" : "PASS");
+   return bad;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -290,6 +350,8 @@ main(int argc, char **argv)
       return compile_all(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);
    if (argc >= 2 && !strcmp(argv[1], "--tfb"))
       return tfb();
-   fprintf(stderr, "usage: air_qc_test --compile LIB.metallib LIST [FC] | --tfb\n");
+   if (argc >= 2 && !strcmp(argv[1], "--surf"))
+      return surf();
+   fprintf(stderr, "usage: air_qc_test --compile LIB.metallib LIST [FC] | --tfb | --surf\n");
    return 2;
 }

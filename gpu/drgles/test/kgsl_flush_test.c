@@ -37,6 +37,8 @@ int host_open(const char *path, int flags, int mode) { (void)flags; (void)mode; 
 int host_close(int fd) { (void)fd; return 0; }
 void *host_alloc(size_t n) { return calloc(1, n); }
 void host_free(void *p) { free(p); }
+void host_lock(void) { }	/* (host_darwin.c: a recursive lock; one thread here) */
+void host_unlock(void) { }
 void host_sleep_ns(int64_t ns) { clock_ns += ns; }
 int host_clock(int c, struct host_ts *t) { (void)c; clock_ns += 50000; t->sec = clock_ns / 1000000000; t->nsec = clock_ns % 1000000000; return 0; }
 long host_write(int fd, const void *b, size_t n) { (void)fd; (void)b; return (long)n; }

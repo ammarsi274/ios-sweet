@@ -20,12 +20,23 @@ static int fails, opened, closed;
 
 /* ---- host.h stubs ---- */
 static int next_fd = 7;
-int host_open(const char *path, int flags, int mode) { (void)flags; (void)mode; CHECK(!strcmp(path, "/dev/null")); return next_fd++; }
-int host_close(int fd) { CHECK(fd == 7); closed++; return 0; }
+#ifndef FLUSH_FILE
+#define FLUSH_FILE 0
+#endif
+static int flush_file = FLUSH_FILE;	/* whether /private/var/db/drgkgsl-flush-all "exists" (-DFLUSH_FILE=1) */
+int host_open(const char *path, int flags, int mode)
+{
+	(void)flags; (void)mode;
+	if (!strcmp(path, "/private/var/db/drgkgsl-flush-all")) return flush_file ? 99 : -2;
+	CHECK(!strcmp(path, "/dev/null")); return next_fd++;
+}
+int host_close(int fd) { if (fd == 99) return 0; CHECK(fd == 7); closed++; return 0; }
 void *host_alloc(size_t n) { return calloc(1, n); }
 void host_sleep_ns(int64_t ns) { (void)ns; }
 int host_clock(int c, struct host_ts *t) { (void)c; t->sec = 0; t->nsec = 0; return 0; }	/* no trace here */
 void host_free(void *p) { free(p); }
+void host_lock(void) { }	/* (host_darwin.c: a recursive lock; one thread here) */
+void host_unlock(void) { }
 long host_write(int fd, const void *b, size_t n) { (void)fd; (void)b; CHECK(0); return (long)n; }	/* no capture here */
 void host_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); printf("  log: "); vprintf(fmt, ap); va_end(ap); }
 
@@ -38,6 +49,8 @@ static struct drgpu_uc_ib last_ibs[DRGPU_UC_MAX_IBS];
 static size_t last_nibs;
 static uint64_t set_options = ~0ull, last_wait[3];
 static int surface_maps, submit_fault;
+/* kernel contexts: 2 first, then 3, 4 (revivals); a faulted one refuses submits and waits as DrgGPU does */
+static uint32_t next_ctx = 2, faulted_ctx, kgen[8], destroyed[8], ndestroyed;
 void *IOServiceMatching(const char *name) { CHECK(!strcmp(name, "DrgGPU")); return (void *)1; }
 mach_port_t IOServiceGetMatchingService(mach_port_t p, const void *m) { CHECK(p == 0 && m); return 0x200; }
 int IOServiceOpen(mach_port_t s, mach_port_t task, uint32_t type, mach_port_t *c) { CHECK(s == 0x200 && task == 0x103 && type == 0); *c = 0x300; opened++; return 0; }
@@ -57,8 +70,8 @@ int IOConnectCallMethod(mach_port_t c, uint32_t sel, const uint64_t *in, uint32_
 	case DRGPU_UC_SYNCSRC_CREATE: out[0] = 1; return 0;
 	case DRGPU_UC_SYNCSRC_DESTROY: CHECK(nin == 1 && in[0] == 1); return 0;
 	case DRGPU_UC_MEMSTORE: out[0] = 0x100abc000ull; out[1] = 0x2000; return 0;
-	case DRGPU_UC_CTX_CREATE: CHECK(nin == 1 && in[0] == 0x001088d2); out[0] = 2; return 0;
-	case DRGPU_UC_CTX_DESTROY: CHECK(nin == 1 && in[0] == 2); return 0;
+	case DRGPU_UC_CTX_CREATE: CHECK(nin == 1 && in[0] == 0x001088d2); out[0] = next_ctx++; return 0;
+	case DRGPU_UC_CTX_DESTROY: CHECK(nin == 1 && in[0] >= 2 && in[0] < next_ctx); destroyed[ndestroyed++ & 7] = (uint32_t)in[0]; return 0;
 	case DRGPU_UC_OBJ_ALLOC: {
 		CHECK(nin == 2 && *nout >= 3 && in[1] == 0x100c1000);
 		uint64_t sz = (in[0] + 0x3fff) & ~0x3fffull;
@@ -69,18 +82,19 @@ int IOConnectCallMethod(mach_port_t c, uint32_t sel, const uint64_t *in, uint32_
 	}
 	case DRGPU_UC_OBJ_FREE:
 		CHECK(nin == 4);
-		if (in[1]) { CHECK(in[2] == 2 && in[3] == 0x1080); pending_free++; }
+		if (in[1]) { CHECK((in[2] == 2 && in[3] == 0x1080) || (in[2] == 4 && in[3] == 1)); pending_free++; }
 		live_objs--;
 		return 0;
 	case DRGPU_UC_SUBMIT:
 		CHECK(nin == 3 && nsin % sizeof(struct drgpu_uc_ib) == 0);
-		if (submit_fault) return E(0x2ca);	/* kIOReturnIOError: context invalidated */
+		if (submit_fault || (faulted_ctx && in[0] == faulted_ctx)) return E(0x2ca);	/* kIOReturnIOError: context invalidated */
 		memcpy(last_submit, in, sizeof(last_submit));
+		if (in[0] >= 3) { CHECK(in[0] < 8); memcpy(last_submit, in, sizeof(last_submit)); out[0] = ++kgen[in[0]]; return 0; }
 		last_nibs = nsin / sizeof(struct drgpu_uc_ib);
 		if (nsin) memcpy(last_ibs, sin, nsin);
 		out[0] = in[2];
 		return 0;
-	case DRGPU_UC_WAIT: CHECK(nin == 3); memcpy(last_wait, in, sizeof(last_wait)); return 0;
+	case DRGPU_UC_WAIT: CHECK(nin == 3); memcpy(last_wait, in, sizeof(last_wait)); return faulted_ctx && in[0] == faulted_ctx ? E(0x2ca) : 0;
 	case DRGPU_UC_SET_OPTIONS: CHECK(nin == 1 && *nout >= 1); set_options = in[0]; out[0] = in[0]; return 0;
 	case DRGPU_UC_SURFACE_MAP:	/* as DrgGPU: a new task mapping of the surface, 16 KiB aligned */
 		CHECK(nin == 1 && in[0] == 2 && *nout >= 3);
@@ -111,6 +125,7 @@ int main(void)
 	int fd = kgsl_open(0x80002);
 	CHECK(fd == 7 && kgsl_is_fd(7) && opened == 1);
 	CHECK(set_options == DRGPU_UC_OPT_KGSL_PREEMPT);	/* framing set on the new connection */
+	CHECK(kgsl_ios_flush_mode() == (flush_file ? KGSL_IOS_FLUSH_ALL : KGSL_IOS_FLUSH_IBS));	/* boot #37 default */
 
 	uint32_t ss[4] = { 0 };
 	CHECK(kgsl_ioctl(fd, 0xc0100940, ss) == 0 && ss[0] == 1);	/* SYNCSOURCE_CREATE */
@@ -200,10 +215,35 @@ int main(void)
 	CHECK(kgsl_ioctl(fd, 0xc040094a, &gc) == -35 && kgsl_ios_faulted());
 	submit_fault = 0;
 
+	/* boot #36: a context the GPU recovery dropped goes on as a new kernel context. The refused submit above
+	 * already made one (3; its retry was refused too); the driver's timestamps go on from its last one (0x3180) */
+	CHECK(ndestroyed == 0);
+	gc = (struct gpu_command){ 0x8, (uintptr_t)&co, sizeof(co), 1, 0, 0, 0, 0, 0, 0, 2, 0 };
+	CHECK(kgsl_ioctl(fd, 0xc040094a, &gc) == 0 && last_submit[0] == 3 && gc.timestamp == 0x3181);
+	faulted_ctx = 3;						/* a fault again: kernel context 4, 3 destroyed */
+	CHECK(kgsl_ioctl(fd, 0xc040094a, &gc) == 0 && last_submit[0] == 4 && gc.timestamp == 0x3182);
+	CHECK(ndestroyed == 1 && destroyed[0] == 3);
+	w[0] = 2; w[1] = 0x3182; w[2] = 500;
+	CHECK(kgsl_ioctl(fd, 0x400c0907, w) == 0 && last_wait[0] == 4 && last_wait[1] == 1 && last_wait[2] == 500);
+	last_wait[0] = 0;
+	w[1] = 0x3181;							/* dropped work: done, no kernel call */
+	CHECK(kgsl_ioctl(fd, 0x400c0907, w) == 0 && last_wait[0] == 0);
+	CHECK(kgsl_cap_wait(fd, 2, 0x3000, 100) == 0 && last_wait[0] == 0);
+	uint32_t ev3[2] = { 2, 0x3182 };				/* free on a live timestamp: in kernel terms */
+	struct gpuobj_free f3 = { 1, (uintptr_t)ev3, id[5], 1, 8 };
+	pending_free = 0;
+	CHECK(kgsl_ioctl(fd, 0x40200946, &f3) == 0 && pending_free == 1);
+	faulted_ctx = 4;						/* a wait on a context the kernel faulted: done */
+	w[1] = 0x3182;
+	CHECK(kgsl_ioctl(fd, 0x400c0907, w) == 0 && last_wait[0] == 4);
+	CHECK(kgsl_ioctl(fd, 0xc040094a, &gc) == 0 && last_submit[0] == 5 && gc.timestamp == 0x3183);
+	faulted_ctx = 0;
+
 	CHECK(kgsl_ioctl(fd, 0xc0080999, dc) == -22);			/* outside the measured set */
 	uint32_t dd[1] = { 2 };
 	CHECK(kgsl_ioctl(fd, 0x40040914, dd) == 0);			/* DRAWCTXT_DESTROY */
-	CHECK(live_objs == 34);
+	CHECK(ndestroyed == 4 && destroyed[1] == 4 && destroyed[2] == 5 && destroyed[3] == 2);	/* the revived kernel context, then its own */
+	CHECK(live_objs == 33);
 	CHECK(kgsl_close(fd) == 1 && closed == 1 && !kgsl_is_fd(fd));
 	printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
 	return fails != 0;

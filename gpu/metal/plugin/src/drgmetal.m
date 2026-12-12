@@ -4564,7 +4564,11 @@ rw_install_fallbacks(void)
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format
 {
 	(void)format;
-	return 256;   /* OneiOS: the same rule as above (gfx9-gfx11 linear pitch, 256 bytes); Jesvi: 64 */
+	/* DRG (boot #37, 2026-12-12): freedreno lays a linear texture over memory only at rows of 64 texels on the
+	 * a5xx (gmem_align_w), 512 bytes for 8-byte texels: CoreAnimation rounded its RGBA16Float rows to the 256 this
+	 * answered and every one was nil in boot #36. 1024 = 64 texels of up to 16 bytes. The phone has this as an
+	 * in-place patch of the CI build (scratch/b43-drgmetal.py, mov w0,#1024). */
+	return 1024;
 }
 
 /*
