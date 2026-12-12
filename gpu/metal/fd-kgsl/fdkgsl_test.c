@@ -278,6 +278,40 @@ main(int argc, char **argv)
          pipe_resource_reference(&hb[c], NULL);
    }
 
+   /* 5. a buffer dropped while the GPU still reads it (boot #38's translation faults): 2000 draws from a
+    * 120 MiB vertex buffer (past freedreno's largest cache bucket, so it is really freed), flushed without a
+    * wait, then the last reference dropped at once. fd-kgsl must free it on its timestamp: the draws still
+    * land, and the kernel log shows no GPU fault. */
+   {
+      /* kgsl_priv.h's struct kgsl_submit_stats, as far as this test reads it */
+      extern struct { uint64_t submits, ibs, commands; unsigned max_ibs; uint64_t deferred_frees; } kgsl_stats;
+      uint64_t before = kgsl_stats.deferred_frees;
+      float gv[6][8];
+      static const float xy[6][2] = { {-1,-1}, {1,-1}, {1,1}, {-1,-1}, {1,1}, {-1,1} };
+      for (int v = 0; v < 6; v++) {
+         float e[8] = { xy[v][0], xy[v][1], 0, 1, 0, 1, 0, 1 };
+         memcpy(gv[v], e, sizeof(e));
+      }
+      struct pipe_resource *big = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT,
+                                                     120u << 20);
+      if (big)
+         pipe_buffer_write(ctx, big, 0, sizeof(gv), gv);
+      struct pipe_vertex_buffer gvb = { .buffer.resource = big };
+      for (int i = 0; big && i < 2000; i++) {
+         ctx->set_vertex_buffers(ctx, 1, &gvb);
+         util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, 0, 6);
+      }
+      ctx->set_vertex_buffers(ctx, 0, NULL);
+      ctx->flush(ctx, NULL, 0);
+      pipe_resource_reference(&big, NULL);
+      done = finish(screen, ctx);
+      uint32_t g1 = read_px(ctx, rt, 4, 4), g2 = read_px(ctx, rt, 59, 59);
+      uint64_t deferred = kgsl_stats.deferred_frees - before;
+      result("busy-free", done && g1 == green && g2 == green && deferred >= 1,
+             "120 MiB buffer dropped under 2000 queued draws: fence %s, (4,4)=0x%08x (59,59)=0x%08x, "
+             "%llu object(s) freed on a timestamp", done ? "ok" : "TIMEOUT", g1, g2, (unsigned long long)deferred);
+   }
+
    /* write the whole target as a PPM for a picture of the result */
    struct pipe_transfer *xfer;
    uint8_t *map = pipe_texture_map(ctx, rt, 0, 0, PIPE_MAP_READ, 0, 0, W, H, &xfer);

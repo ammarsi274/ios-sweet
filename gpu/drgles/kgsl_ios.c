@@ -385,12 +385,20 @@ static int kgsl_open_unlocked(int flags)
 		host_log("drgles: %s open failed 0x%x\n", DRGPU_UC_SERVICE, kr);
 		return err_of(kr);
 	}
-	uint64_t ver = 0;
+	uint64_t ver[2] = { 0, 0 };
 	d->conn = conn;
-	if (call(d, DRGPU_UC_GET_VERSION, 0, 0, 0, 0, &ver, 1, 0, 0) || ver != DRGPU_UC_VERSION) {
-		host_log("drgles: %s ABI %llu, want %d\n", DRGPU_UC_SERVICE, (unsigned long long)ver, DRGPU_UC_VERSION);
+	if (call(d, DRGPU_UC_GET_VERSION, 0, 0, 0, 0, ver, 2, 0, 0) || ver[0] != DRGPU_UC_VERSION) {
+		host_log("drgles: %s ABI %llu, want %d\n", DRGPU_UC_SERVICE, (unsigned long long)ver[0], DRGPU_UC_VERSION);
 		IOServiceClose(conn);
 		return -E_NODEV;
+	}
+	/* Boot #39: a kernel with XNU 0943 makes OBJ_ALLOC pages write-combined in every mapping, so the CPU holds no
+	 * lines of them and FLUSH_MAPPED's cleaning (up to 5.9 s of every 10 s in backboardd, boot #38) buys nothing.
+	 * IB1s are still cleaned (a few KiB); the mode a caller or FLUSH_ALL_FILE chose stands. */
+	if (!flush_chosen && opt_flush == KGSL_IOS_FLUSH_MAPPED && (ver[1] & DRGPU_UC_CAP_WC_OBJECTS)) {
+		opt_flush = KGSL_IOS_FLUSH_IBS;
+		host_log("drgles: GPU objects are write-combined in every mapping (kernel caps 0x%llx): IB1s only are "
+			 "cleaned before a submit\n", (unsigned long long)ver[1]);
 	}
 	if (opt_framing) {
 		uint64_t in[1] = { opt_framing }, got[1] = { 0 };

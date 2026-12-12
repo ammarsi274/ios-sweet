@@ -14,7 +14,7 @@ for f in a530_pm4.fw a530_pfp.fw a512_zap.mdt a512_zap.b00 a512_zap.b01 a512_zap
 done
 adb push F:/Nokia-HackiOs/scratch/fdk/fdkgsl_test /tmp/fdkgsl_test >/dev/null || exit 1
 adb shell 'chmod 755 /tmp/fdkgsl_test; dmesg -c >/dev/null 2>&1;
-  HOME=/tmp MESA_SHADER_CACHE_DISABLE=true FD_MESA_DEBUG=msgs \
+  HOME=/tmp MESA_SHADER_CACHE_DISABLE=true FD_MESA_DEBUG=msgs FDK_STATS=1 \
   /tmp/fdkgsl_test /dev/kgsl-3d0 > /tmp/fdkgsl.out 2>&1; echo "exit=$?" >> /tmp/fdkgsl.out'
 adb pull /tmp/fdkgsl.out "$OUT/" >/dev/null
 adb pull /tmp/fdkgsl.ppm "$OUT/" >/dev/null 2>&1

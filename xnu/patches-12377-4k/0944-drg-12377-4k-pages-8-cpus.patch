@@ -1,0 +1,170 @@
+xnu-12377 port: NEW: 0944: DRG runs XNU with 4 KB pages on all eight cores, booted on Silver CPU0 (iOS 27, boot #39).
+
+Proven (boot #37 debug, 2026-12-12; CORE-PLAN.md section 4):
+- The Silver cores (Cortex-A53) have no 16 KB translation granule: ID_AA64MMFR0 = 0x1122 (TGran16 = 0). Gold
+  (Cortex-A73) has both. A 16 KB-page kernel can only run on the four Gold cores.
+- xnu-12377 keeps the native 4 KB path: ARM_PGSHIFT 12 without __ARM_16K_PG__, pmap_pt_attr_4k as native_pt_attr,
+  T0SZ/T1SZ_BOOT 25 (39-bit VA, root at L1, three levels).
+- Boot #3 started all seven secondaries from Silver CPU0 while CPU0 stayed on.
+Change (only for the 4 KB build; the 16 KB kernel is built without this patch):
+- DRG.h: no __ARM_16K_PG__; DRG_SMP_MAX_CPUS 8.
+- makedefs: DRG uses the small (iOS) kernel layout, linked at 0xfffffff007004000. The macOS large-memory layout
+  starts kernel VA at -2 TB, which a 39-bit TTBR1 cannot reach.
+- vm_param.h: DRG user VA ends at 0xFC0000000 (the iOS value), inside a 39-bit TTBR0; macOS's 0x7FFFFE000000
+  needs 47 bits.
+- start.s: the splash framebuffer is mapped as 32 MB of L2 blocks (one 32 MB block with 16 KB pages, sixteen
+  2 MB blocks with 4 KB). RAM starts at 0xae000000, in the same 1 GB L1 slot as the framebuffer (0x9d400000), so
+  the first V=P L2 table still covers it.
+- DrgCPU: every Kryo 260 core (Silver 0x0-0x3, Gold 0x100-0x103); the boot core is whichever one the ADT names as
+  running, not Gold 0x100.
+
+diff --git a/iokit/Kernel/arm/DrgCPU.cpp b/iokit/Kernel/arm/DrgCPU.cpp
+index fd79dafca0f70db21fed7934c13faa4b0ee5181b..bf32b28f614f1e3438499f6459b6c77ad506fc39 100644
+--- a/iokit/Kernel/arm/DrgCPU.cpp
++++ b/iokit/Kernel/arm/DrgCPU.cpp
+@@ -73,8 +73,8 @@ DrgCPU::start(IOService *provider)
+ 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+ 		return false;
+ 	}
+-	/* SDM636 Gold cluster: MPIDR Aff1 = 1, Aff0 = core 0-3 */
+-	if ((cpu->phys_id & ~0x3u) != 0x100 ||
++	/* SDM636: Silver MPIDR 0x0-0x3 (Aff1 = 0), Gold 0x100-0x103 (Aff1 = 1); patch 0944 runs on all eight */
++	if (((cpu->phys_id & ~0x3u) != 0x100 && (cpu->phys_id & ~0x3u) != 0x0) ||
+ 	    topology->num_cpus > DRG_SMP_MAX_CPUS) {
+ 		panic("DRG CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+@@ -144,9 +144,10 @@ DrgCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		}
+ 		IOSleep(1);
+ 	}
+-	/* The DRG ADT has cpu0 = Gold 0x100 as the boot CPU, then 0x101-0x103. */
+-	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0x100) {
+-		panic("DRG CPU: expected boot MPIDR 0x100 and logical CPU 0");
++	/* The DRG ADT's cpu0 is the core the shim booted XNU on: Silver 0x0 (4K pages, patch 0944) or Gold 0x100. */
++	if (topology->boot_cpu->cpu_id != 0 ||
++	    (topology->boot_cpu->phys_id != 0x0 && topology->boot_cpu->phys_id != 0x100)) {
++		panic("DRG CPU: expected boot MPIDR 0x0 or 0x100 and logical CPU 0");
+ 	}
+ 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+ 		DrgCPU *cpu = __atomic_load_n(&drg_cpus[i], __ATOMIC_ACQUIRE);
+@@ -233,7 +234,7 @@ DrgCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ {
+ 	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
+ 	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
+-	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0x100 ||
++	if (start_paddr != 0 || arg_paddr != 0 || cpu == ml_get_topology_info()->boot_cpu ||
+ 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
+ 		panic("DRG CPU: cpu=%u unsupported restart", getCPUNumber());
+ 	}
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index e34bd19cd1bf977a5c435e00c951892f69353f10..70656a85bd1df0d0b15dbae6d3cd1e7731102def 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -451,6 +451,13 @@ ARM64_LINK_ADDR    = 0xfffffe0007004000
+ endif
+ 
+ 
++# DRG with 4K pages (patch 0944): 39-bit kernel VA, so the small (iOS) kernel layout
++ifeq ($(CURRENT_MACHINE_CONFIG),DRG)
++ARM64_LARGE_MEMORY = 0
++ARM64_PLKSEG_ADDR  = 0xfffffff004004000
++ARM64_LINK_ADDR    = 0xfffffff007004000
++endif
++
+ ifeq ($(ARM64_LARGE_MEMORY),1)
+ 	ARM64_EXTRA_BUILD_FLAGS += -DARM_LARGE_MEMORY=1
+ else
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index f733993d59c54925f0deac239fa9ac8f2e9330d8..969fc0931b355dbbc132507a6dd205b48249806c 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -691,19 +691,26 @@ Lkernelcache_base_found:
+ 
+ #if defined(DRG)
+ 	/*
+-	 * Splash framebuffer: one 32MB Normal-NC block in the EXISTING V=P
+-	 * L2 table. Both framebuffer and RAM use L1 index 0; another call to
+-	 * create_bootstrap_mapping would replace the RAM L2 table.
+-	 * DRG uses 16K pages and all bring-up RAM is below 4GB, so the first
+-	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
++	 * Splash framebuffer: 32MB of Normal-NC L2 blocks in the EXISTING V=P
++	 * L2 table (one block with 16K pages, sixteen 2MB blocks with 4K).
++	 * Framebuffer and RAM (0xae000000) share one L1 entry (16K: 64GB,
++	 * 4K: the 1GB at 0x80000000); another call to create_bootstrap_mapping
++	 * would replace the RAM L2 table. The first V=P L2 page is
++	 * bootstrap_pagetables + 2*PGBYTES.
+ 	 */
+ 	MOV64	x10, 0x9d400000
++	add		x13, x25, #(2 * PGBYTES)
++	mov		x9, #(0x2000000 >> ARM_TT_L2_SHIFT)
++Ldrg_fb_block:
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+-	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++	mov		x12, #(ARM_TT_L2_SIZE)
++	add		x10, x10, x12
++	subs	x9, x9, #1
++	b.ne	Ldrg_fb_block
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index 8d11b54eb16488ff58318912c8a87d6ea1c99898..6678afa7f49a77e9d143fb8f51d0cf3b8b325a65 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -133,9 +133,9 @@ extern int PAGE_SHIFT_CONST;
+ 
+ /* system-wide values */
+ #define MACH_VM_MIN_ADDRESS_RAW 0x0ULL
+-#if defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)
++#if (defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)) && !defined(ARM64_BOARD_CONFIG_DRG)
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+-#else
++#else   /* DRG (patch 0944): 4K pages, 39-bit TTBR0: the iOS limit */
+ #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
+ #endif
+ 
+diff --git a/pexpert/pexpert/arm64/DRG.h b/pexpert/pexpert/arm64/DRG.h
+index d888c419e9ef88d53f3dcc253b92211afe492b4c..35c0d59052136a60cceaa03cb1e7ab28d68bf1e8 100644
+--- a/pexpert/pexpert/arm64/DRG.h
++++ b/pexpert/pexpert/arm64/DRG.h
+@@ -3,7 +3,8 @@
+  * Snapdragon 636): Kryo 260 Gold/Silver (A73/A53 class), ARMv8.0, no PAC.
+  *
+  * Generic ARM like BCM2837 (no APPLE_ARM64_ARCH_FAMILY: none of Apple's
+- * implementation-defined system registers exist), 16K pages and GICv3 like
++ * implementation-defined system registers exist), 4K pages (the Silver
++ * Cortex-A53 cores have no 16K granule; patch 0944) and GICv3 like
+  * VMAPPLE. Unlike VMAPPLE the GIC has two security states (GICD_TYPER
+  * SecurityExtn=1): Group 0 belongs to TrustZone, so every interrupt,
+  * including the timer, is a Group 1 IRQ taken through sleh_irq().
+@@ -18,12 +19,12 @@
+ #define DRG                     1
+ 
+ /*
+- * All eight cores (six A55 + two A76) as one homogeneous SMP cluster:
+- * cpus=N is clamped here. Same ISA level (ARMv8.2), 64-byte lines, PSCI
+- * CPU_ON; the scheduler does not know the A76s are faster (no AMP/P-E
+- * clusters yet).
++ * All eight cores (four Silver A53 + four Gold A73) as one homogeneous SMP
++ * cluster: cpus=N is clamped here. Same ISA level (ARMv8.0), 64-byte lines,
++ * PSCI CPU_ON; the scheduler does not know the Gold cores are faster (no
++ * AMP/P-E clusters yet). Boots on Silver CPU0 (ADT cpu0 = MPIDR 0x0).
+  */
+-#define DRG_SMP_MAX_CPUS         4
++#define DRG_SMP_MAX_CPUS         8
+ 
+ #define ARM_ARCH_TIMER
+ #define __ARM_ARCH__              8
+@@ -34,7 +35,7 @@
+ #define __ARM_ENABLE_SWAP__       1
+ #define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+ /* no __ARM_PAN_AVAILABLE__: Kryo 260 is ARMv8.0, ID_AA64MMFR1.PAN = 0 */
+-#define __ARM_16K_PG__            1
++/* no __ARM_16K_PG__: 4K pages, the granule every core has (patch 0944) */
+ 
+ #define HAS_GIC_V3                1
+ 

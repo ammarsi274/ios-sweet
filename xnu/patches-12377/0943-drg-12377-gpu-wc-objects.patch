@@ -1,0 +1,192 @@
+xnu-12377 port: NEW: 0943: DRG GPU objects are write-combined in every mapping; a GPU fault names the object it hit (iOS 27 boot #38).
+
+Proven (boot #38 kernel log logs/klog-boot38.txt, 2026-12-12):
+- kgsl_ios FLUSH_MAPPED (clean every mapped object before each submit) removed the stale-cache CP faults of boot
+  #37 (fsr 0x400: 36 -> 1) but cleaned 45-65 MB per submit, 1.5-5.9 s of every 10 s in backboardd: the lag.
+- OBJ_ALLOC's pages are a kernel IOBufferMemoryDescriptor: cacheable in the kernel's own mapping and in the
+  physical aperture, write-combined only in the task's view. A cacheable alias is enough for the CPU to hold
+  lines of memory the GPU reads.
+- 6 SMMU translation faults (fsr 0x80000402) stayed; the log does not say whose address it was.
+Change:
+- OBJ_ALLOC sets each page's cache attributes to VM_WIMG_WCOMB (pmap_set_cache_attributes: every mapping of the
+  page, the physical aperture included, with the cache cleaned on the change) before it maps the object, and
+  puts VM_WIMG_DEFAULT back before the pages are released. IOSurfaces (SURFACE_MAP) are left as they are.
+- GET_VERSION returns DRGPU_UC_CAP_WC_OBJECTS in out[1] (0 from older kernels), so kgsl_ios can drop its
+  per-submit cleaning when the kernel has this.
+- A GPU fault logs where its address lies: a live object, one waiting for its timestamp, one given back lately
+  (the last 32, with how long ago), or none.
+
+diff --git a/bsd/dev/drgpu/drgpu_uc.h b/bsd/dev/drgpu/drgpu_uc.h
+index d18a193eca7a1ef9330b7a8c77fc2b67d3e49673..6e5bdda24e285a06decc1a13bc7a842eb2fed02d 100755
+--- a/bsd/dev/drgpu/drgpu_uc.h
++++ b/bsd/dev/drgpu/drgpu_uc.h
+@@ -45,7 +45,7 @@ enum drgpu_uc_selector {
+ 	/* in: object id: clean and invalidate the CPU caches over it (for memory
+ 	 * the CPU maps cached, such as IOSurfaces created cacheable) */
+ 	DRGPU_UC_OBJ_SYNC = 11,
+-	/* out: DRGPU_UC_VERSION */
++	/* out: DRGPU_UC_VERSION, DRGPU_UC_CAP_* bits (0 from a kernel before 0943) */
+ 	DRGPU_UC_GET_VERSION = 12,
+ 	/* in: DRGPU_UC_OPT_* bits for this connection's later submissions; out: the bits in effect */
+ 	DRGPU_UC_SET_OPTIONS = 13,
+@@ -62,6 +62,11 @@ enum drgpu_uc_selector {
+ #define DRGPU_UC_OPT_WFI		0x2u
+ #define DRGPU_UC_OPT_ALL		0x3u
+ 
++/* GET_VERSION out[1] */
++#define DRGPU_UC_CAP_WC_OBJECTS		0x1u	/* OBJ_ALLOC pages are write-combined in every mapping, the
++						 * kernel's included: the CPU needs no cache maintenance
++						 * for them (XNU 0943, boot #39) */
++
+ struct drgpu_uc_ib {
+ 	uint64_t gpuaddr;	/* 4-byte aligned */
+ 	uint64_t bytes;		/* multiple of 4 */
+diff --git a/iokit/Kernel/arm/DrgGPU.cpp b/iokit/Kernel/arm/DrgGPU.cpp
+index 80c362089d2760b87bee7a596f5ba8be3aed653b..7ab456276f9d442fbef70a18db455668eadbaa61 100755
+--- a/iokit/Kernel/arm/DrgGPU.cpp
++++ b/iokit/Kernel/arm/DrgGPU.cpp
+@@ -29,6 +29,8 @@
+  * drggpu_idle=<ms> (0: never collapse).
+  */
+ #include <pexpert/arm64/board_config.h>
++#include <vm/memory_types.h>	/* VM_WIMG_* */
++extern "C" void pmap_set_cache_attributes(unsigned int, unsigned int);	/* vm/pmap.h */
+ 
+ #if defined(DRG)
+ #include <IOKit/IOService.h>
+@@ -191,6 +193,12 @@ private:
+ 	uint64_t             fBusySince;        /* 0: idle */
+ 	uint64_t             fBusyAccum;
+ 
++	/* the last objects given back, for a fault's address (boot #38's translation faults) */
++	struct {
++		uint64_t va, size, abs;
++	}                    fFreed[32];
++	uint32_t             fFreedNext;
++
+ public:
+ 	/* drgpu_os hooks */
+ 	uintptr_t osMmio(uint64_t pa, uint64_t len);
+@@ -240,8 +248,35 @@ struct drg_gpu_obj {
+ 	bool                pending;    /* freed on (pendCtx, pendTs) */
+ 	bool                surface;    /* an imported IOSurface (not counted, prepared here) */
+ 	bool                unmapped;   /* off the GPU, waiting for the TLB flush */
++	bool                wc;         /* OBJ_ALLOC: its pages were made write-combined (drg_gpu_set_wimg) */
+ };
+ 
++/*
++ * Every page of md to `wimg` in every mapping of it (the kernel's, the physical aperture, any task's): the pmap
++ * cleans the cache when a page leaves the cacheable mode. Boot #38: with the kernel's aliases cacheable, only
++ * cleaning each object before each submit (kgsl_ios FLUSH_MAPPED) kept the GPU from reading stale memory, and
++ * that cleaning cost up to 5.9 s of every 10 s.
++ */
++static void
++drg_gpu_set_wimg(IOMemoryDescriptor *md, uint64_t size, unsigned int wimg)
++{
++	uint64_t off = 0;
++	while (off < size) {
++		IOByteCount seg = 0;
++		addr64_t pa = md->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
++		if (pa == 0 || seg == 0) {
++			break;
++		}
++		if (seg > size - off) {
++			seg = size - off;
++		}
++		for (uint64_t k = trunc_page_64(pa); k < pa + seg; k += PAGE_SIZE) {
++			pmap_set_cache_attributes((ppnum_t)atop_64(k), wimg);
++		}
++		off += seg;
++	}
++}
++
+ class DrgGPUUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(DrgGPUUserClient);
+ 	friend class DrgGPU;
+@@ -1119,9 +1154,10 @@ DrgGPU::dumpFault(uint32_t status)
+ 	IOLog("DRG GPU: fault detail: pfp opcode 0x%08x, ib1 0x%llx left %u dw, ib2 0x%llx left %u dw, "
+ 	    "last ctx %u ts 0x%x\n", opcode, ib1, regRead(CP_IB1_BUFSZ), ib2, regRead(CP_IB2_BUFSZ),
+ 	    ctx, os_atomic_load(&fLastTs, acquire));
++	uint64_t far = drgpu_rd(fG.smmu + SMMU_CB0_FAR_LO) | (uint64_t)drgpu_rd(fG.smmu + SMMU_CB0_FAR_HI) << 32;
+ 	IOLog("DRG GPU: fault smmu: fsr 0x%x far 0x%llx fsynr0 0x%x ttbr0 0x%llx\n",
+ 	    drgpu_rd(fG.smmu + SMMU_CB0_FSR),
+-	    drgpu_rd(fG.smmu + SMMU_CB0_FAR_LO) | (uint64_t)drgpu_rd(fG.smmu + SMMU_CB0_FAR_HI) << 32,
++	    far,
+ 	    drgpu_rd(fG.smmu + SMMU_CB0_FSYNR0),
+ 	    drgpu_rd(fG.smmu + SMMU_CB0_TTBR0_LO) | (uint64_t)drgpu_rd(fG.smmu + SMMU_CB0_TTBR0_HI) << 32);
+ 	/* FSR is write-1-to-clear (arm-smmu.c): boot #51's mode 2 still showed mode 3's fault */
+@@ -1129,6 +1165,33 @@ DrgGPU::dumpFault(uint32_t status)
+ 
+ 	/* the words around each IB position, as the CPU sees them in the owner's object */
+ 	DrgGPUUserClient *c = ctx != 0 && ctx < DRGPU_MS_RB ? fCtx[ctx].owner : NULL;
++
++	/* boot #38: 6 translation faults (fsr 0x80000402) with no word on whose address it was */
++	if (far != 0) {
++		const char *where = "in no object of the last context's client";
++		uint64_t base = 0, len = 0, agoMs = 0;
++		for (uint32_t i = 0; c != NULL && i < c->fObjCap; i++) {
++			struct drg_gpu_obj *o = &c->fObjs[i];
++			if (o->md != NULL && far >= o->gpuaddr && far < o->gpuaddr + o->size) {
++				where = o->pending ? "in an object waiting for its free timestamp" :
++				    o->unmapped ? "in an object already off the GPU" : "in a live object";
++				base = o->gpuaddr;
++				len = o->size;
++				break;
++			}
++		}
++		for (uint32_t k = 0; base == 0 && k < 32; k++) {
++			if (fFreed[k].size != 0 && far >= fFreed[k].va && far < fFreed[k].va + fFreed[k].size) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time() - fFreed[k].abs, &ns);
++				where = "in an object given back";
++				base = fFreed[k].va;
++				len = fFreed[k].size;
++				agoMs = ns / 1000000;
++			}
++		}
++		IOLog("DRG GPU: fault far 0x%llx %s (0x%llx size 0x%llx, %llu ms ago)\n", far, where, base, len, agoMs);
++	}
+ 	const uint64_t at[2] = { ib1, ib2 };
+ 	for (unsigned k = 0; c != NULL && k < 2; k++) {
+ 		uint64_t a = at[k];
+@@ -1605,11 +1668,15 @@ DrgGPUUserClient::objAlloc(uint64_t size, uint64_t flags, uint64_t *out)
+ 	}
+ 	bzero(md->getBytesNoCopy(), size);
+ 	md->performOperation(kIOMemoryIncoherentIOFlush, 0, size);
++	drg_gpu_set_wimg(md, size, VM_WIMG_WCOMB);
+ 	IOReturn rc = objInsert(md, size, (flags & DRGPU_KGSL_MEMFLAGS_GPUREADONLY) != 0, false, out);
+-	md->release();
+ 	if (rc == kIOReturnSuccess) {
++		fObjs[out[0] - 1].wc = true;
+ 		fBytes += size;
++	} else {
++		drg_gpu_set_wimg(md, size, VM_WIMG_DEFAULT);
+ 	}
++	md->release();
+ 	return rc;
+ }
+ 
+@@ -1665,6 +1732,13 @@ DrgGPUUserClient::releaseUnmapped(void)
+ 		} else {
+ 			fBytes -= o->size;
+ 		}
++		if (o->wc) {
++			drg_gpu_set_wimg(o->md, o->size, VM_WIMG_DEFAULT);
++		}
++		uint32_t f = fGPU->fFreedNext++ % 32;
++		fGPU->fFreed[f].va = o->gpuaddr;
++		fGPU->fFreed[f].size = o->size;
++		fGPU->fFreed[f].abs = mach_absolute_time();
+ 		o->md->release();
+ 		bzero(o, sizeof(*o));
+ 	}
+@@ -1956,7 +2030,8 @@ DrgGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 	}
+ 	case DRGPU_UC_GET_VERSION:
+ 		out[0] = DRGPU_UC_VERSION;
+-		outCount = 1;
++		out[1] = DRGPU_UC_CAP_WC_OBJECTS;
++		outCount = 2;
+ 		break;
+ 	case DRGPU_UC_SET_OPTIONS: {
+ 		if (nin < 1 || (in[0] & ~(uint64_t)DRGPU_UC_OPT_ALL) != 0) {

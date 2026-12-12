@@ -25,6 +25,13 @@
  *       answer DrgMetal gives from boot #37, scratch/b43-drgmetal.py): which ones this library lays, and that
  *       the laid ones are one memory with their buffer.
  *
+ *   air_qc_test --threads LIB.metallib NAME
+ *       Boot #38 (2026-12-12): MercuryPosterExtension's VideoToolbox kernel was refused at dispatch ("asks for
+ *       512 threads in a threadgroup and the compiled shader takes at most N"). Builds kernel NAME as a compute
+ *       pipeline, prints what the pipeline reports (-maxTotalThreadsPerThreadgroup, -threadExecutionWidth), then
+ *       dispatches one group of each size 1024..32 (x,1,1) over zeroed 4 MiB buffers and 64x64 textures and
+ *       prints which sizes the compiled shader takes.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
@@ -342,6 +349,82 @@ surf(void)
    return bad;
 }
 
+static int
+threads(const char *libpath, const char *name)
+{
+   size_t size = 0;
+   void *data = slurp(libpath, &size);
+   struct air_metallib ml;
+   const char *perr = NULL;
+   if (!data || !air_metallib_parse(NULL, data, size, &ml, &perr)) {
+      printf("%s: %s\n", libpath, perr ? perr : "cannot read");
+      return 2;
+   }
+   const void *bc = NULL;
+   size_t bc_size = 0;
+   for (unsigned i = 0; i < ml.num_functions; i++)
+      if (!strcmp(ml.functions[i].name, name)) {
+         bc = ml.functions[i].bitcode;
+         bc_size = ml.functions[i].bitcode_size;
+      }
+   if (!bc) {
+      printf("%s: not in the container\n", name);
+      return 2;
+   }
+   char why[WHY] = "";
+   struct rwa_device *dev = rwa_device_open(why, sizeof(why));
+   if (!dev) {
+      printf("no device: %s\n", why);
+      return 2;
+   }
+   struct rwa_compute_info info = { 0 };
+   struct rwa_compute *c = rwa_compute_create(dev, bc, bc_size, name, &info, why, sizeof(why));
+   if (!c) {
+      printf("refused: %s\n", why);
+      return 1;
+   }
+   printf("%s: reports max threads %u, execution width %u, %u buffers, %u textures, %u samplers, %u shared bytes\n",
+          name, info.max_threads_per_group, info.thread_execution_width, info.buffers, info.textures,
+          info.samplers, info.static_shared_bytes);
+   struct rwa_buffer *bufs[32] = { 0 };
+   struct rwa_texture *texs[32] = { 0 };
+   unsigned nb = info.buffers < 32 ? info.buffers : 32, nt = info.textures < 32 ? info.textures : 32;
+   for (unsigned i = 0; i < nb; i++) {
+      bufs[i] = rwa_buffer_create(dev, 4u << 20, why, sizeof(why));
+      if (bufs[i])
+         memset(rwa_buffer_map(bufs[i]), 0, 4u << 20);
+   }
+   for (unsigned i = 0; i < nt; i++) {
+      struct rwa_texture_shape shape = { .pixel_format = MTL_BGRA8, .type = MTL_TEX_2D, .width = 64, .height = 64,
+                                         .depth = 1, .mip_levels = 1, .array_length = 1, .sample_count = 1,
+                                         .usage = 0x3 };
+      texs[i] = rwa_texture_create(dev, &shape, why, sizeof(why));
+   }
+   struct rwa_bindings b = { .buffers = bufs, .buffer_count = nb, .textures = texs, .texture_count = nt };
+   int best = 0;
+   static const unsigned sizes[] = { 1024, 512, 384, 256, 192, 128, 64, 32 };
+   for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+      const unsigned groups[3] = { 1, 1, 1 }, block[3] = { sizes[k], 1, 1 };
+      why[0] = 0;
+      int rc = rwa_dispatch(c, &b, groups, block, why, sizeof(why));
+      printf("group %4u: %s%s\n", sizes[k], rc ? "refused: " : "ok", rc ? why : "");
+      if (!rc && !best)
+         best = (int)sizes[k];
+   }
+   printf("RESULT %s: largest group taken %d (pipeline reported %u)\n", name, best, info.max_threads_per_group);
+   /* what an application then asks for: width x (reported / width), as VideoToolbox does */
+   {
+      unsigned w = info.thread_execution_width ? info.thread_execution_width : 1;
+      const unsigned groups[3] = { 4, 4, 1 }, block[3] = { w, info.max_threads_per_group / w, 1 };
+      why[0] = 0;
+      int rc = rwa_dispatch(c, &b, groups, block, why, sizeof(why));
+      printf("APP SHAPE %ux%u: %s%s\n", block[0], block[1], rc ? "refused: " : "ok", rc ? why : "");
+   }
+   rwa_compute_destroy(c);
+   rwa_device_close(dev);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -352,6 +435,8 @@ main(int argc, char **argv)
       return tfb();
    if (argc >= 2 && !strcmp(argv[1], "--surf"))
       return surf();
-   fprintf(stderr, "usage: air_qc_test --compile LIB.metallib LIST [FC] | --tfb | --surf\n");
+   if (argc >= 4 && !strcmp(argv[1], "--threads"))
+      return threads(argv[2], argv[3]);
+   fprintf(stderr, "usage: air_qc_test --compile LIB.metallib LIST [FC] | --tfb | --surf | --threads LIB.metallib NAME\n");
    return 2;
 }

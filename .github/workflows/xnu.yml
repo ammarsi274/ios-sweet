@@ -73,6 +73,12 @@ jobs:
           if-no-files-found: warn
 
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # 12377: the 16 KB-page kernel (Gold cores) and, from the same tree plus xnu/patches-12377-4k, the 4 KB one
+        # (all eight cores: the Silver Cortex-A53 has no 16 KB granule; boot #39)
+        pages: ${{ fromJSON(inputs.xnu == '12377' && '["16k","4k"]' || '["16k"]') }}
     # macos-14 (the last image with Xcode 15) is retired. macos-15's oldest Xcode
     # is 16.0; its iig emits IORPC.kernelContent, which xnu-8796 lacks, so the
     # build takes Xcode 15.0.1's iig output from xnu/iig-xcode15 (tools/iig-pinned.sh)
@@ -100,6 +106,7 @@ jobs:
             [ "$BOARD" = drg ] || { echo "::error::xnu 12377 is drg only"; exit 1; }
             # 26.x applies patches/26.0 (no patches/26.5 dir); ours are DRG-named already
             cp xnu/patches-12377/*.patch xnu/patches-12377/*.sh dxb/patches/26.0/
+            if [ "${{ matrix.pages }}" = 4k ]; then cp xnu/patches-12377-4k/*.patch dxb/patches/26.0/; fi
             python3 xnu/drg-overlay.py --dxb-only dxb
             ls dxb/patches/26.0
           else
@@ -192,7 +199,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-buildtree
+          name: xnu-buildtree${{ matrix.pages == '4k' && '-4k' || '' }}
           path: buildtree.tgz
           retention-days: 7
 
@@ -229,6 +236,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ env.XNU == '12377' && 'xnu-kernel-drg-12377' || (env.BOARD == 'drg' && 'xnu-kernel-drg' || 'xnu-kernel') }}
+          name: ${{ env.XNU == '12377' && 'xnu-kernel-drg-12377' || (env.BOARD == 'drg' && 'xnu-kernel-drg' || 'xnu-kernel') }}${{ matrix.pages == '4k' && '-4k' || '' }}
           path: out/
           if-no-files-found: warn

@@ -111,6 +111,51 @@ def stub(ba_pa, entry_pa):
     return struct.pack('<4I2Q', 0x58000080, 0x580000a1, 0xd61f0020, 0xd503201f, ba_pa, entry_pa)
 
 
+# --smp N: QEMU virt with virtualization=on, so PSCI is called with SMC (as on the phone) and every CPU starts
+# at EL2. The boot CPU drops to EL1 here, as the phone's firmware hands over: HCR_EL2.RW, timer and GIC system
+# register access for EL1, then the same three instructions as stub() (start.s's drg_secondary_entry does
+# this for the secondaries).
+STUB_EL2_ASM = """
+	mrs	x2, CurrentEL
+	cmp	x2, #8
+	b.ne	1f
+	mov	x2, #(1 << 31)
+	msr	hcr_el2, x2
+	mov	x2, #3
+	msr	cnthctl_el2, x2
+	msr	cntvoff_el2, xzr
+	mrs	x2, S3_4_C12_C9_5	// ICC_SRE_EL2
+	orr	x2, x2, #1
+	orr	x2, x2, #8
+	msr	S3_4_C12_C9_5, x2
+	msr	vttbr_el2, xzr
+	msr	cptr_el2, xzr
+	mov	x2, #0x3c5
+	msr	spsr_el2, x2
+	adr	x2, 1f
+	msr	elr_el2, x2
+	isb
+	eret
+1:	ldr	x0, ba
+	ldr	x1, entry
+	br	x1
+	.balign 8
+ba:	.quad	0
+entry:	.quad	0
+"""
+
+
+def stub_el2(ba_pa, entry_pa, workdir):
+    src, obj, bin_ = (os.path.join(workdir, f) for f in ('stub2.S', 'stub2.o', 'stub2.raw'))
+    open(src, 'w').write(STUB_EL2_ASM)
+    subprocess.check_call(['aarch64-linux-gnu-as', '-o', obj, src])
+    subprocess.check_call(['aarch64-linux-gnu-objcopy', '-O', 'binary', '-j', '.text', obj, bin_])
+    code = bytearray(open(bin_, 'rb').read())
+    assert len(code) % 8 == 0 and code[-16:] == bytes(16), 'stub2: ba/entry slots not at the end'
+    struct.pack_into('<2Q', code, len(code) - 16, ba_pa, entry_pa)
+    return bytes(code)
+
+
 def write_png(path, raw):
     rows = []
     for y in range(FB_H):
@@ -231,6 +276,8 @@ def main():
     ap.add_argument('--gdb', action='store_true', help='start halted, gdb stub on :1234, no timeout')
     ap.add_argument('--hmp', action='append', default=[], help='extra monitor command run after stop (repeatable), e.g. "x /8gx 0xfffffe..."')
     ap.add_argument('--cpu', default='cortex-a76', help='QEMU CPU model (default: cortex-a76)')
+    ap.add_argument('--smp', type=int, default=1, help='CPUs; >1 runs virt with virtualization=on (PSCI by SMC, '
+                    'entry at EL2; pair with mkadt.py --qemu --smp N)')
     ap.add_argument('--kernel', help='matching unstripped kernel, for exact framebuffer text decoding (uses llvm-nm)')
     ap.add_argument('--fail-on-panic', action='store_true', help='exit 2 for a visible panic, 3 for incomplete/blank decoding; requires --kernel')
     ap.add_argument('--live-serial', action='store_true', help='stream serial console output to stdout in real time')
@@ -272,7 +319,7 @@ def main():
 
     phys_base, img, ba_pa, entry_pa = build_image(payload)
     open(f'{out}/ram.bin', 'wb').write(img)
-    open(f'{out}/stub.bin', 'wb').write(stub(ba_pa, entry_pa))
+    open(f'{out}/stub.bin', 'wb').write(stub(ba_pa, entry_pa) if a.smp == 1 else stub_el2(ba_pa, entry_pa, out))
     print(f'phys_base={phys_base:#x} boot_args={ba_pa:#x} entry={entry_pa:#x}', file=sys.stderr)
 
     mon = f'{out}/mon.sock'
@@ -281,7 +328,8 @@ def main():
     # virt RAM starts at 0x40000000: cover the payload's RAM (mkadt.py --highmem needs 8G).
     mem_size = struct.unpack_from('<Q', payload, 0x40)[0]
     ram_gib = max(4, -(-(phys_base + mem_size - 0x40000000) // (1 << 30)))
-    cmd = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', a.cpu, '-smp', '1', '-m', f'{ram_gib}G',
+    machine = 'virt,gic-version=3' + (',virtualization=on' if a.smp > 1 else '')
+    cmd = ['qemu-system-aarch64', '-M', machine, '-cpu', a.cpu, '-smp', str(a.smp), '-m', f'{ram_gib}G',
            '-nographic', '-serial', f'file:{out}/serial.txt', '-qmp', f'unix:{mon},server,nowait',
            '-d', 'int,guest_errors,unimp', '-D', f'{out}/qemu.log', '-no-reboot',
            '-device', f'loader,file={out}/ram.bin,addr={phys_base:#x},force-raw=on',

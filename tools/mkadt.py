@@ -2,7 +2,7 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--board drg]
+address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu [--smp N]] [--highmem] [--board drg [--cpus8]]
 
 --board drg: Nokia 6.1 Plus (SDM636). Addresses from the DRG live FDT; XNU
 runs on the four Gold cores only (16K granule), the shim hands over to 0x100.
@@ -57,6 +57,8 @@ DRG_FB_H = 2280
 DRG_ECID = 0x4452470000000001  # 'DRG' + 1, synthetic
 # Gold cluster only: Silver lacks the 16K granule. MPIDR Aff1 = cluster, Aff0 = core.
 DRG_GOLD_MPIDRS = (0x100, 0x101, 0x102, 0x103)
+# --cpus8 (4 KB-page kernel, patch 0944): every core, Silver CPU0 first (the shim boots XNU there, DRG_BOOT_SILVER).
+DRG_ALL_MPIDRS = (0x0, 0x1, 0x2, 0x3, 0x100, 0x101, 0x102, 0x103)
 # eMMC host (sdhci@c0c4000 hc_mem / cmdq_mem) and the low-bank DMA range, see the drg-emmc node
 DRG_EMMC_HC, DRG_EMMC_CQ = 0x0c0c4000, 0x0c0c5000
 DRG_EMMC_DMA, DRG_EMMC_DMA_SIZE = 0x84800000, 0x200000
@@ -113,7 +115,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, board='sweet'):
+def build(seed=None, qemu=False, highmem=False, board='sweet', cpus8=False, qemu_smp=1):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     drg = board == 'drg'
     if drg:
@@ -187,9 +189,11 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
     # DRG: the four Gold cores (Kryo 260 Gold, one cluster); cpu0 = 0x100 is
     # the core the shim hands the boot to.
     cpu_nodes = []
-    for core in range(1 if qemu else 4 if drg else 8):
+    # --cpus8: Silver 0x0-0x3 then Gold 0x100-0x103, booted on Silver CPU0. --qemu --smp N: QEMU virt's MPIDRs 0..N-1.
+    ncpu = qemu_smp if qemu else 8 if cpus8 else 4 if drg else 8
+    for core in range(ncpu):
         # --qemu: QEMU virt's single CPU has MPIDR 0 (else ml_get_cpu_number() = -1 -> assertion)
-        mpidr = 0 if qemu else DRG_GOLD_MPIDRS[core] if drg else core << 8
+        mpidr = core if qemu else DRG_ALL_MPIDRS[core] if cpus8 else DRG_GOLD_MPIDRS[core] if drg else core << 8
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
@@ -205,8 +209,9 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
             ('l3-cache-id', u32(0)),     # shared L3
             ('state', cstr('running' if core == 0 else 'stopped')),
             ('timebase-frequency', u32(timebase)),
-            # DRG Gold max 1.8 GHz
-            ('clock-frequency', u32(1804800000 if drg else 2304000000 if core >= 6 else 1804800000)),
+            # DRG Gold max 1.8 GHz, Silver 1.6 GHz
+            ('clock-frequency', u32((1612800000 if cpus8 and mpidr < 0x100 else 1804800000) if drg else
+                                    2304000000 if core >= 6 else 1804800000)),
             ('bus-frequency', u32(100000000)),
             ('memory-frequency', u32(1866000000)),
             ('peripheral-frequency', u32(timebase)),
@@ -328,7 +333,9 @@ if __name__ == '__main__':
         CHOSEN_IOS27 = [('kernel-ctrr-to-be-enabled', u32(1))]
         if not os.path.exists(PRODUCT_ADT):
             sys.exit(f'{PRODUCT_ADT} missing: decode DeviceTree.n104ap.im4p from the iOS 27 IPSW')
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board)
+    smp = int(sys.argv[sys.argv.index('--smp') + 1]) if '--smp' in sys.argv else 1
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board,
+                 cpus8='--cpus8' in sys.argv, qemu_smp=smp)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

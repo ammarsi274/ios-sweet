@@ -84,6 +84,7 @@ unsigned kgsl_max_ibs(void);
 struct kgsl_submit_stats {
    uint64_t submits, ibs, commands;
    unsigned max_ibs;
+   uint64_t deferred_frees;   /* objects freed on a timestamp (kgsl_bo_close_handle) */
 };
 extern struct kgsl_submit_stats kgsl_stats;
 
@@ -91,6 +92,9 @@ struct kgsl_bo {
    struct fd_bo base;
    uint64_t gpuaddr;
    uint64_t mmapsize;
+   /* set by kgsl_bo_destroy when the GPU may still use the object: free it on this timestamp */
+   bool free_on_event;
+   uint32_t free_ctx, free_ts;
 };
 FD_DEFINE_CAST(fd_bo, kgsl_bo);
 

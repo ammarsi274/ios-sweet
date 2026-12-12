@@ -45,7 +45,7 @@ enum drgpu_uc_selector {
 	/* in: object id: clean and invalidate the CPU caches over it (for memory
 	 * the CPU maps cached, such as IOSurfaces created cacheable) */
 	DRGPU_UC_OBJ_SYNC = 11,
-	/* out: DRGPU_UC_VERSION */
+	/* out: DRGPU_UC_VERSION, DRGPU_UC_CAP_* bits (0 from a kernel before 0943) */
 	DRGPU_UC_GET_VERSION = 12,
 	/* in: DRGPU_UC_OPT_* bits for this connection's later submissions; out: the bits in effect */
 	DRGPU_UC_SET_OPTIONS = 13,
@@ -61,6 +61,11 @@ enum drgpu_uc_selector {
 #define DRGPU_UC_OPT_KGSL_PREEMPT	0x1u
 #define DRGPU_UC_OPT_WFI		0x2u
 #define DRGPU_UC_OPT_ALL		0x3u
+
+/* GET_VERSION out[1] */
+#define DRGPU_UC_CAP_WC_OBJECTS		0x1u	/* OBJ_ALLOC pages are write-combined in every mapping, the
+						 * kernel's included: the CPU needs no cache maintenance
+						 * for them (XNU 0943, boot #39) */
 
 struct drgpu_uc_ib {
 	uint64_t gpuaddr;	/* 4-byte aligned */

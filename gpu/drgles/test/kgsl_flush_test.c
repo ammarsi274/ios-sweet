@@ -28,12 +28,21 @@ uint64_t rwa_surface_sync(int surface_id);	/* kgsl_ios.c */
 typedef unsigned int mach_port_t;
 mach_port_t mach_task_self_ = 0x103;
 static int fails;
+static uint64_t fake_caps;	/* GET_VERSION out[1] */
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
 /* ---- host.h stubs; the clock advances 50 us per read ---- */
 static int next_fd = 7;
 static int64_t clock_ns;
-int host_open(const char *path, int flags, int mode) { (void)flags; (void)mode; CHECK(!strcmp(path, "/dev/null")); return next_fd++; }
+int host_open(const char *path, int flags, int mode)
+{
+	(void)flags;
+	(void)mode;
+	if (!strcmp(path, "/private/var/db/drgkgsl-flush-all"))
+		return -2;	/* no such file: the default stands */
+	CHECK(!strcmp(path, "/dev/null"));
+	return next_fd++;
+}
 int host_close(int fd) { (void)fd; return 0; }
 void *host_alloc(size_t n) { return calloc(1, n); }
 void host_free(void *p) { free(p); }
@@ -151,7 +160,11 @@ int IOConnectCallMethod(mach_port_t c, uint32_t sel, const uint64_t *in, uint32_
 {
 	(void)c; (void)nin; (void)sin; (void)nsin; (void)nout; (void)sout; (void)nsout;
 	switch (sel) {
-	case DRGPU_UC_GET_VERSION: out[0] = DRGPU_UC_VERSION; return 0;
+	case DRGPU_UC_GET_VERSION:
+		out[0] = DRGPU_UC_VERSION;
+		if (nout && *nout >= 2)
+			out[1] = fake_caps;
+		return 0;
 	case DRGPU_UC_SET_OPTIONS: out[0] = in[0]; return 0;
 	case DRGPU_UC_OBJ_ALLOC:	/* the capture's id and address (its 4 KiB mmapsize, not DrgGPU's 16 KiB) */
 		CHECK(in[0] <= pend_size);
@@ -540,6 +553,24 @@ static void sync_tests(void)
 	CHECK(kgsl_close(fd) == 1);
 }
 
+/* XNU 0943's capability: the first open of a process drops FLUSH_MAPPED for FLUSH_IBS; a chosen mode stands */
+static void caps_test(void)
+{
+	CHECK(kgsl_ios_flush_mode() == KGSL_IOS_FLUSH_MAPPED);
+	fake_caps = DRGPU_UC_CAP_WC_OBJECTS;
+	int fd = kgsl_open(0x80002);
+	CHECK(fd >= 0);
+	CHECK(kgsl_ios_flush_mode() == KGSL_IOS_FLUSH_IBS);
+	CHECK(kgsl_close(fd) == 1);
+	kgsl_ios_flush(KGSL_IOS_FLUSH_MAPPED);
+	fd = kgsl_open(0x80002);
+	CHECK(fd >= 0);
+	CHECK(kgsl_ios_flush_mode() == KGSL_IOS_FLUSH_MAPPED);	/* chosen: the kernel's caps do not change it */
+	CHECK(kgsl_close(fd) == 1);
+	fake_caps = 0;
+	printf("caps: write-combined objects -> IB1s only; a chosen mode stands\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2) {
@@ -547,6 +578,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	CHECK(kgsl_ios_flush_mode() == KGSL_IOS_FLUSH_MAPPED);	/* boot #38 default, before anything sets a mode */
+	caps_test();
 	FILE *f = fopen(argv[1], "rb");
 	if (!f) {
 		perror(argv[1]);

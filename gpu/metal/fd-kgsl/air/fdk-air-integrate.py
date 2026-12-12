@@ -1351,4 +1351,45 @@ patch(ai, """   } else if (!strcmp(op, "pack") && n->num >= 2 &&
    } else if (!strcmp(op, "pack") && n->num >= 2 &&
               (!strcmp(n->part[1], "unorm4x8") || !strcmp(n->part[1], "snorm4x8") ||""", "step 31 */")
 
+# 32. (boot #38, 2026-12-12) A compute pipeline reports the compiled shader's own thread limit. It reported the
+#     device's (512 on the Adreno 512); VideoToolbox's VTMTSComputeFunction then asked for 32 x 16 = 512 threads
+#     (threadExecutionWidth x maxTotal / width) and every dispatch was refused: ir3's variant of that kernel takes
+#     at most 32 (registers; TWRP, air_qc_test --threads, logs/b38/vt-threads.txt), so MercuryPosterExtension drew
+#     no wallpaper. At creation the variant for (width, 1, 1) gives a first limit; a size counts once the variant
+#     built for it accepts it (halving down to one wave), and that is what -maxTotalThreadsPerThreadgroup says.
+#     The dispatch check stays.
+am = os.path.join(air, "air_metal.c")
+patch(am, """struct rwa_compute *
+rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,""",
+"""static void *compute_state_for(struct rwa_compute *compute, const unsigned block[3],
+                               char *why, size_t why_size);   /* step 32 */
+
+struct rwa_compute *
+rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,""", "step 32 */")
+patch(am, """   compute->caps.max_threads_per_group = device->max_threads_per_group;
+""", """   compute->caps.max_threads_per_group = device->max_threads_per_group;
+   {  /* step 32b: the compiled variant's limit. A larger group can make ir3 build a variant that takes
+       * fewer threads (VTMTSComputeFunction: the variant for 32 takes 64, the one for 64 takes 32), so a
+       * size counts only once the variant built FOR it accepts it: halve from the first answer down to
+       * one wave. */
+      const unsigned w = MAX2(device->thread_execution_width, 1);
+      const unsigned probe[3] = { w, 1, 1 };
+      char probe_why[256] = "";
+      void *cso = compute_state_for(compute, probe, probe_why, sizeof(probe_why));
+      if (cso && device->pipe->get_compute_state_info) {
+         struct pipe_compute_state_object_info si = { 0 };
+         device->pipe->get_compute_state_info(device->pipe, cso, &si);
+         unsigned n = MIN2(si.max_threads ? si.max_threads : w, compute->caps.max_threads_per_group);
+         n = MAX2(n / w * w, w);
+         while (n > w) {
+            const unsigned block[3] = { n, 1, 1 };
+            if (compute_state_for(compute, block, probe_why, sizeof(probe_why)))
+               break;
+            n = MAX2(n / 2 / w * w, w);
+         }
+         compute->caps.max_threads_per_group = n;
+      }
+   }
+""", "step 32b")
+
 print("air integrated into", mesa)

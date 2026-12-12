@@ -1335,6 +1335,8 @@ static void cpu_flush(void)
 }
 #endif
 
+static void __attribute__((noreturn)) drg_boot_main(void);
+
 static void __attribute__((noreturn)) drg_gold_main(void)
 {
 	stage = "gold";
@@ -1343,7 +1345,15 @@ static void __attribute__((noreturn)) drg_gold_main(void)
 	while (!silver_done)
 		;
 	delay_ms(100);	/* let Silver CPU0 finish CPU_OFF */
+	drg_boot_main();
+}
 
+/*
+ * Probes, then XNU from the ramdisk: on Gold 0x100 after the handoff, or (DRG_BOOT_SILVER) on Silver CPU0 where
+ * ABL entered. The probes only read (OSM, ID registers) or power the touch and LDO rails; none depends on the core.
+ */
+static void __attribute__((noreturn)) drg_boot_main(void)
+{
 	stage = "gold osm";
 	drg_osm_probe();
 	stage = "gold cpu probe";
@@ -1368,7 +1378,11 @@ static void __attribute__((noreturn)) drg_gold_main(void)
 	/* A NOKIAXNU payload in the ramdisk: boot XNU from here (returns only on error). */
 	stage = "gold loader";
 	con_skip();
+#ifdef DRG_BOOT_SILVER
+	con_str("SILVER", "loading xnu on Silver CPU0 (4 KB pages, 8 cores)");
+#else
 	con_str("GOLD", "loading xnu on the Gold core");
+#endif
 	con_str("LOADER", loader_boot(handoff_dtb));
 
 	/*
@@ -1422,6 +1436,15 @@ static void __attribute__((noreturn)) drg_main(uint64_t dtb)
 	con_hex2("PSCI", "ver=", smc(PSCI_VERSION, 0, 0, 0), "wdt=", rd32(WDT_BASE + WDT_EN));
 	con_skip();
 
+#ifdef DRG_BOOT_SILVER
+	/*
+	 * Boot #39: a 4 KB-page XNU (patch 0944) runs on every core, so it starts here on Silver CPU0 and brings up
+	 * the other seven itself (PSCI CPU_ON). Boot #3 started all seven from here while CPU0 stayed on; the
+	 * secondaries stayed ON_PENDING only after the shim powered the Silver cluster off for the Gold handoff.
+	 */
+	handoff_dtb = dtb;
+	drg_boot_main();
+#endif
 	stage = "handoff";
 	handoff_dtb = dtb;
 	handoff_req = 1;

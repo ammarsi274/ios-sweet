@@ -70,15 +70,73 @@ kgsl_obj_free(int fd, uint32_t id)
 
 /* fd_device_funcs.bo_close_handle: fd_bo_fini_common() calls it, under table_lock, to drop the
  * kernel object (msm: GEM_CLOSE). */
+static int
+kgsl_ts_wait(int fd, uint32_t ctx, uint32_t ts)
+{
+   struct kgsl_device_waittimestamp_ctxtid req = { .context_id = ctx, .timestamp = ts, .timeout = 2000 };
+   return fdk_ioctl(fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &req);
+}
+
+/*
+ * Boot #38 (2026-12-12): 6 GPU translation faults (fsr 0x80000402) after FLUSH_MAPPED had removed the stale-cache
+ * ones. freedreno drops a buffer when its last CPU reference goes, which can be while a submitted command buffer
+ * still reads it, and GPUOBJ_FREE without an event takes its GPU address away at once. A busy object is now freed
+ * on its last timestamp (KGSL_GPUOBJ_FREE_ON_EVENT), which Linux KGSL and kgsl_ios both take; if that is refused,
+ * the timestamp is waited for first.
+ */
 void
 kgsl_bo_close_handle(struct fd_bo *bo)
 {
+   struct kgsl_bo *kb = to_kgsl_bo(bo);
+   if (kb->free_on_event) {
+      struct kgsl_gpu_event_timestamp ev = { .context_id = kb->free_ctx, .timestamp = kb->free_ts };
+      struct kgsl_gpuobj_free req = {
+         .flags = KGSL_GPUOBJ_FREE_ON_EVENT,
+         .priv = (uint64_t)(uintptr_t)&ev,
+         .id = bo->handle,
+         .type = KGSL_GPU_EVENT_TIMESTAMP,
+         .len = sizeof(ev),
+      };
+      if (!fdk_ioctl(bo->dev->fd, IOCTL_KGSL_GPUOBJ_FREE, &req)) {
+         kgsl_stats.deferred_frees++;
+         return;
+      }
+      kgsl_ts_wait(bo->dev->fd, kb->free_ctx, kb->free_ts);
+   }
    kgsl_obj_free(bo->dev->fd, bo->handle);
+}
+
+/* Which timestamp the object must outlive, from freedreno's own fences on it (cleanup_fences' test). Called
+ * before fd_bo_fini_common drops them. Every submit that used the object held a reference to it until it reached
+ * the kernel, so each fence's kfence is set by now. Busy on two contexts: the older one is waited for here. */
+static void
+kgsl_bo_note_busy(struct fd_bo *bo)
+{
+   struct kgsl_bo *kb = to_kgsl_bo(bo);
+   kb->free_on_event = false;
+   if (bo->alloc_flags & _FD_BO_NOSYNC)
+      return;
+   for (int i = 0; i < bo->nr_fences; i++) {
+      struct fd_fence *f = bo->fences[i];
+      if (!f || !f->pipe || !fd_fence_before(f->pipe->control->fence, f->ufence))
+         continue;   /* retired */
+      if (!util_queue_fence_is_signalled(&f->ready))
+         continue;   /* not submitted: no timestamp to wait on (and the GPU cannot be using it) */
+      uint32_t ctx = to_kgsl_pipe(f->pipe)->context_id;
+      if (kb->free_on_event && kb->free_ctx != ctx)
+         kgsl_ts_wait(bo->dev->fd, kb->free_ctx, kb->free_ts);
+      else if (kb->free_on_event && fd_fence_after(kb->free_ts, f->kfence))
+         continue;
+      kb->free_on_event = true;
+      kb->free_ctx = ctx;
+      kb->free_ts = f->kfence;
+   }
 }
 
 static void
 kgsl_bo_destroy(struct fd_bo *bo)
 {
+   kgsl_bo_note_busy(bo);
    /* unmap here with the KGSL mapping size (fd_bo_fini_common would os_munmap bo->size) */
    if (bo->map) {
       fdk_munmap(bo->map, kgsl_bo_map_size(bo));
