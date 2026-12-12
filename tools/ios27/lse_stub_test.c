@@ -4,6 +4,8 @@
  * x0-x25 and NZCV from a context, branches to the stub, and comes back through "br x26" at site+4; then every
  * register and NZCV are compared with the model (only the atomic's own result register and memory may change).
  * Then a multithreaded check: N threads add 1 through the ldadd stub / a cas-stub loop; the totals must be exact.
+ * Boot #38: CASP{,A,L,AL} W/X pairs as a fourth kind, and N threads adding (1, 3) to a 16-byte pair through a
+ * caspal-stub loop (a torn pair would break hi == 3 * lo).
  *   build: clang --target=aarch64-linux-android29 ... (see build line in BOOTLOG); run: lse_stub_test [cases]
  */
 #include <stdio.h>
@@ -49,10 +51,13 @@ static void sync_code(void *beg, void *end)
 	__asm__ volatile("isb" ::: "memory");
 }
 
+static long casp_eq;
 static uint32_t *page;			/* RWX: [0] site, [1] br x26, stub at [16] */
 
 static uint32_t make(int kind, int op, int size, int acq, int rel, uint32_t rs, uint32_t rt, uint32_t rn)
 {
+	if (kind == LSE_CASP)
+		return (uint32_t)(size == 3) << 30 | 0x08207c00u | (uint32_t)acq << 22 | rs << 16 | (uint32_t)rel << 15 | rn << 5 | rt;
 	if (kind == LSE_CAS)
 		return (uint32_t)size << 30 | 0x08a07c00u | (uint32_t)acq << 22 | rs << 16 | (uint32_t)rel << 15 | rn << 5 | rt;
 	return (uint32_t)size << 30 | 0x38200000u | (uint32_t)acq << 23 | (uint32_t)rel << 22 | rs << 16 | (uint32_t)op << 12 |
@@ -70,6 +75,7 @@ static int prepare(uint32_t w)
 }
 
 static uint64_t mem[4] __attribute__((aligned(64)));
+static volatile uint64_t pair[2] __attribute__((aligned(64)));
 
 /*
  * Atomicity under contention: every thread adds 1 to one shared counter `iters` times through the ldaddal stub,
@@ -96,6 +102,14 @@ static void *mt_worker(void *arg)
 			if (c.x[1] == seen) break;
 		}
 	}
+	for (long i = 0; i < mt_iters; i++) {			/* caspal x2, x3, x4, x5, [x0] until it succeeds */
+		for (;;) {
+			uint64_t lo = pair[0], hi = pair[1];
+			c.x[0] = (uint64_t)(uintptr_t)pair, c.x[2] = lo, c.x[3] = hi, c.x[4] = lo + 1, c.x[5] = hi + 3;
+			run_stub(&c, (uint64_t)(uintptr_t)&mtpage[80]);
+			if (c.x[2] == lo && c.x[3] == hi) break;
+		}
+	}
 	return 0;
 }
 
@@ -109,7 +123,11 @@ static long mt_test(int threads, long iters)
 	memcpy(&mtpage[16], s, (size_t)n1 * 4);
 	int n2 = lse_stub_emit(make(LSE_CAS, 0, 3, 1, 1, 1, 2, 0), (uint64_t)(uintptr_t)&mtpage[0], (uint64_t)(uintptr_t)&mtpage[48], s);
 	memcpy(&mtpage[48], s, (size_t)n2 * 4);
-	sync_code(mtpage, &mtpage[48 + n2]);
+	int n3 = lse_stub_emit(make(LSE_CASP, 0, 3, 1, 1, 2, 4, 0), (uint64_t)(uintptr_t)&mtpage[0], (uint64_t)(uintptr_t)&mtpage[80], s);
+	if (n3 <= 0) return 1;
+	memcpy(&mtpage[80], s, (size_t)n3 * 4);
+	sync_code(mtpage, &mtpage[80 + n3]);
+	pair[0] = pair[1] = 0;
 	counter = 0;
 	mt_iters = iters;
 	pthread_t t[16];
@@ -118,8 +136,65 @@ static long mt_test(int threads, long iters)
 	uint64_t want = 2ull * (uint64_t)threads * (uint64_t)iters;
 	printf("multithread: %d threads x %ld ldaddal + %ld casal increments: counter %llu, want %llu: %s\n", threads, iters,
 	       iters, (unsigned long long)counter, (unsigned long long)want, counter == want ? "EXACT" : "LOST UPDATES");
+	uint64_t pw = (uint64_t)threads * (uint64_t)iters;
+	int pok = pair[0] == pw && pair[1] == 3 * pw;
+	printf("multithread: %d threads x %ld caspal pair increments (+1, +3): pair %llu/%llu, want %llu/%llu: %s\n", threads,
+	       iters, (unsigned long long)pair[0], (unsigned long long)pair[1], (unsigned long long)pw,
+	       (unsigned long long)(3 * pw), pok ? "EXACT" : "LOST OR TORN UPDATES");
 	fflush(stdout);
-	return counter != want;
+	return counter != want || !pok;
+}
+
+/* one random CASP case (W or X pair, any ordering, registers as the encoding allows) against the model */
+static int casp_case(long *fails)
+{
+	int size = rnd() & 1 ? 3 : 2, acq = (int)(rnd() & 1), rel = (int)(rnd() & 1);
+	uint32_t rs, rt, rn;
+	do { rs = (uint32_t)(rnd() % 9) * 2; rt = (uint32_t)(rnd() % 9) * 2; rn = (uint32_t)(rnd() % 18); }
+	while (rn == rs || rn == rs + 1 || rn == rt || rn == rt + 1);
+	uint32_t w = make(LSE_CASP, 0, size, acq, rel, rs, rt, rn);
+	if (prepare(w) < 0) { printf("emit failed %08x\n", w); (*fails)++; return 0; }
+	struct ctx in, out;
+	for (int r = 0; r < 31; r++) in.x[r] = rnd();
+	in.nzcv = (rnd() & 0xf) << 28;
+	uint64_t mask = size == 3 ? ~0ull : 0xffffffffull;
+	unsigned esz = size == 3 ? 8 : 4, off = size == 3 ? 0 : (unsigned)(rnd() & 1) * 8;
+	mem[0] = rnd(); mem[1] = rnd(); mem[2] = rnd();
+	uint8_t *addr = (uint8_t *)mem + off;
+	uint64_t o0 = 0, o1 = 0;
+	memcpy(&o0, addr, esz);
+	memcpy(&o1, addr + esz, esz);
+	if (rnd() & 1) {				/* half the cases compare equal */
+		in.x[rs] = o0 | (rnd() & ~mask);
+		in.x[rs + 1] = o1 | (rnd() & ~mask);
+	}
+	in.x[rn] = (uint64_t)(uintptr_t)addr;
+	if (rn == rs || rn == rs + 1 || rn == rt || rn == rt + 1) return 0;
+	struct ctx exp = in;
+	uint64_t s0 = in.x[rs] & mask, s1 = in.x[rs + 1] & mask, t0 = in.x[rt] & mask, t1 = in.x[rt + 1] & mask;
+	int eq = o0 == s0 && o1 == s1;
+	uint64_t m[3] = { mem[0], mem[1], mem[2] };
+	if (eq) {
+		memcpy((uint8_t *)m + off, &t0, esz);
+		memcpy((uint8_t *)m + off + esz, &t1, esz);
+	}
+	exp.x[rs] = o0, exp.x[rs + 1] = o1;
+	out = in;
+	run_stub(&out, (uint64_t)(uintptr_t)&page[16]);
+	int bad = mem[0] != m[0] || mem[1] != m[1] || mem[2] != m[2] || out.nzcv != in.nzcv;
+	for (int r = 0; r <= 25; r++)
+		if (r != 18 && out.x[r] != exp.x[r]) bad = 1;
+	if (bad) {
+		if (*fails < 10) {
+			printf("FAIL casp %08x size %d acq %d rel %d rs %u rt %u rn %u eq %d\n", w, size, acq, rel, rs, rt, rn, eq);
+			for (int r = 0; r <= 25; r++)
+				if (r != 18 && out.x[r] != exp.x[r])
+					printf("  x%d = %016llx want %016llx\n", r, (unsigned long long)out.x[r], (unsigned long long)exp.x[r]);
+		}
+		(*fails)++;
+	}
+	casp_eq += eq;
+	return 1;
 }
 
 static int main_(int argc, char **argv, char **envp)
@@ -130,7 +205,11 @@ static int main_(int argc, char **argv, char **envp)
 	if (page == MAP_FAILED) { perror("mmap rwx"); return 1; }
 	page[1] = 0xd61f0000u | 26u << 5;	/* br x26 */
 	for (long t = 0; t < cases; t++) {
-		int kind = (int)(rnd() % 3) + 1, op = 0;
+		int kind = (int)(rnd() % 4) + 1, op = 0;
+		if (kind == 4) {
+			if (casp_case(&fails)) done++;
+			continue;
+		}
 		if (kind == LSE_LDOP) op = (int)(rnd() % 4);
 		if (kind == LSE_SWP) op = 8;
 		int size = (int)(rnd() % 4), acq = (int)(rnd() & 1), rel = (int)(rnd() & 1);
@@ -181,12 +260,16 @@ static int main_(int argc, char **argv, char **envp)
 			fails++;
 		}
 	}
-	printf("single-thread: %ld cases, %ld failures\n", done, fails);
+	printf("single-thread: %ld cases, %ld failures (CASP cases that compared equal: %ld)\n", done, fails, casp_eq);
 	fflush(stdout);
 	fails += mt_test(8, 200000);
 	return fails != 0;
 }
 
+#ifdef LSE_TEST_GLIBC
+/* static glibc build (boot #38): aarch64-linux-gnu-gcc -O2 -static -pthread -DLSE_TEST_GLIBC lse_stub_test.c */
+int main(int argc, char **argv, char **envp) { return main_(argc, argv, envp); }
+#else
 /* bionic start-up as in the other TWRP probes: the dynamic linker jumps to _start with sp at argc */
 extern void __libc_init(void *raw_args, void (*onexit)(void), int (*slingshot)(int, char **, char **), const void *structors);
 __attribute__((used)) static void start_c(void *raw_args)
@@ -196,3 +279,4 @@ __attribute__((used)) static void start_c(void *raw_args)
 }
 __asm__(".text\n.globl _start\n.type _start,%function\n_start:\n"
 	"mov x29, #0\nmov x30, #0\nmov x0, sp\nb start_c\n");
+#endif
