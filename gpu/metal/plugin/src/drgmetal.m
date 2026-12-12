@@ -3078,6 +3078,166 @@ rm_offered(const char *process, char *why, size_t why_size)
 	return NO;
 }
 
+/*
+ * Boot #34 (11 December 2026): the window server's first frame through this driver ended it three times with
+ *
+ *   NSInvalidArgumentException: -[RedwoodMetalCommandBuffer setResponsibleTaskIDs:count:]:
+ *   unrecognized selector sent to instance
+ *
+ * and launchd rebooted the phone ("critical process crashes: backboardd"). Apple's _MTLCommandBuffer has that
+ * method, but as an ABSTRACT one: its whole body is `mov x2, x1; b -[NSObject doesNotRecognizeSelector:]`
+ * (Metal+0x1ceb00), there for every driver to override. Read offline from the iOS 27 cache (scratch/b40-abstract.py):
+ * of the abstract methods in every Apple base class these classes descend from, it is the only one CoreAnimation
+ * references that this driver did not override; of everything Apple's counterpart classes and the Metal protocols
+ * declare, CoreAnimation references two more that nothing in the chain answers (-setOwnerWithIdentity: on resources,
+ * -iosurface on buffers). Those three are answered by name below.
+ *
+ * And for whatever the next caller sends that was not on that list (another framework, another process), every class
+ * of this driver answers the two ways an unimplemented message ends a process:
+ *   - an abstract method of the base class calls -doesNotRecognizeSelector: directly: ours records it once per
+ *     selector and returns 0 (the abstract method tail-calls it, so 0 is what its caller gets);
+ *   - a selector nothing in the chain has goes through forwarding: -methodSignatureForSelector: gives the signature
+ *     Apple's own driver classes or the Metal protocols declare (or "@@:" when none does), and -forwardInvocation:
+ *     records it once and returns zero of the right size.
+ * -respondsToSelector: is untouched, so a caller that asks first still hears NO.
+ */
+#define RW_SEL_SEEN_MAX 64
+static SEL rw_sel_seen[RW_SEL_SEEN_MAX];
+static unsigned rw_sel_seen_n;
+static pthread_mutex_t rw_sel_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+rw_sel_note(id self, SEL sel, const char *how)
+{
+	BOOL first = YES;
+
+	pthread_mutex_lock(&rw_sel_lock);
+	for (unsigned i = 0; i < rw_sel_seen_n; i++) {
+		if (rw_sel_seen[i] == sel) {
+			first = NO;
+			break;
+		}
+	}
+	if (first && rw_sel_seen_n < RW_SEL_SEEN_MAX) {
+		rw_sel_seen[rw_sel_seen_n++] = sel;
+	}
+	pthread_mutex_unlock(&rw_sel_lock);
+	if (first) {
+		m2m_log('W', "SEL", "-[%s %s] is not implemented by this driver: %s, 0 returned instead of an exception\n",
+		    object_getClassName(self), sel_getName(sel), how);
+	}
+}
+
+static id
+rw_does_not_recognize(id self, SEL cmd, SEL sel)
+{
+	(void)cmd;
+	rw_sel_note(self, sel, "abstract method of Apple's base class");
+	return nil;
+}
+
+static const char *
+rw_types_for(SEL sel)
+{
+	static const char *classes[] = {
+		"IOGPUMetalCommandBuffer", "IOGPUMetalCommandQueue", "IOGPUMetalDevice", "IOGPUMetalTexture",
+		"IOGPUMetalBuffer", "IOGPUMetalResource", "IOGPUMetalRenderCommandEncoder", "IOGPUMetalBlitCommandEncoder",
+		"IOGPUMetalComputeCommandEncoder", "IOGPUMetalCommandEncoder", "_MTLCommandBuffer", "_MTLCommandQueue",
+		"_MTLCommandEncoder", "_MTLDevice", "_MTLResource", "_MTLRenderPipelineState", "_MTLComputePipelineState",
+		"_MTLDepthStencilState", "_MTLSamplerState",
+	};
+	static const char *protocols[] = {
+		"MTLCommandBuffer", "MTLCommandQueue", "MTLDevice", "MTLDeviceSPI", "MTLTexture", "MTLTextureSPI",
+		"MTLBuffer", "MTLResource", "MTLResourceSPI", "MTLAllocation", "MTLCommandEncoder", "MTLCommandEncoderSPI",
+		"MTLRenderCommandEncoder", "MTLBlitCommandEncoder", "MTLComputeCommandEncoder", "MTLRenderPipelineState",
+		"MTLComputePipelineState", "MTLSamplerState", "MTLSamplerStateSPI", "MTLDepthStencilState",
+		"MTLDepthStencilStateSPI", "MTLArgumentEncoder",
+	};
+	for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+		Class c = objc_getClass(classes[i]);
+		Method m = c != Nil ? class_getInstanceMethod(c, sel) : NULL;
+		if (m != NULL && method_getTypeEncoding(m) != NULL) {
+			return method_getTypeEncoding(m);
+		}
+	}
+	for (size_t i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
+		Protocol *p = objc_getProtocol(protocols[i]);
+		if (p == NULL) {
+			continue;
+		}
+		for (int req = 1; req >= 0; req--) {
+			struct objc_method_description d = protocol_getMethodDescription(p, sel, (BOOL)req, YES);
+			if (d.types != NULL) {
+				return d.types;
+			}
+		}
+	}
+	return "@@:";
+}
+
+static NSMethodSignature *
+rw_method_signature(id self, SEL cmd, SEL sel)
+{
+	struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+	NSMethodSignature *s = ((NSMethodSignature *(*)(struct objc_super *, SEL, SEL))objc_msgSendSuper)(&sup, cmd, sel);
+
+	if (s != nil) {
+		return s;
+	}
+	@try {
+		s = [NSMethodSignature signatureWithObjCTypes:rw_types_for(sel)];
+	} @catch (id e) {
+		(void)e;
+		s = nil;
+	}
+	return s != nil ? s : [NSMethodSignature signatureWithObjCTypes:"@@:"];
+}
+
+static void
+rw_forward_invocation(id self, SEL cmd, NSInvocation *inv)
+{
+	(void)cmd;
+	rw_sel_note(self, [inv selector], "forwarded");
+	NSUInteger n = [[inv methodSignature] methodReturnLength];
+	if (n > 0) {
+		void *zero = calloc(1, n);
+		if (zero != NULL) {
+			[inv setReturnValue:zero];
+			free(zero);
+		}
+	}
+}
+
+static void
+rw_install_fallbacks(void)
+{
+	static const char *names[] = {
+		"DrgMetalDevice", "RedwoodMetalBuffer", "RedwoodMetalTexture", "RedwoodMetalSampler",
+		"RedwoodMetalDepthStencilState", "RedwoodMetalComputePipeline", "RedwoodMetalRenderPipeline",
+		"RedwoodMetalCommandQueue", "RedwoodMetalCommandBuffer", "RedwoodMetalRenderEncoder",
+		"RedwoodMetalBlitEncoder", "RedwoodMetalComputeEncoder", "RedwoodMetalArgumentEncoder",
+	};
+	static BOOL done;
+	unsigned added = 0;
+
+	if (done) {
+		return;
+	}
+	done = YES;
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		Class c = objc_getClass(names[i]);
+		if (c == Nil) {
+			m2m_log('W', "SEL", "class %s is not in this process: no fallback for it\n", names[i]);
+			continue;
+		}
+		added += class_addMethod(c, @selector(doesNotRecognizeSelector:), (IMP)rw_does_not_recognize, "@@::");
+		added += class_addMethod(c, @selector(methodSignatureForSelector:), (IMP)rw_method_signature, "@@::");
+		added += class_addMethod(c, @selector(forwardInvocation:), (IMP)rw_forward_invocation, "v@:@");
+	}
+	m2m_log('I', "SEL", "unimplemented-message fallback installed: %u methods on %zu classes\n", added,
+	    sizeof(names) / sizeof(names[0]));
+}
+
 @implementation DrgMetalDevice
 
 + (void)load
@@ -3087,6 +3247,7 @@ rm_offered(const char *process, char *why, size_t why_size)
 	}
 	ensure_spi(self);
 	rw_declare_protocols();
+	rw_install_fallbacks();
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
@@ -4982,6 +5143,10 @@ rm_offered(const char *process, char *why, size_t why_size)
 /* Protected (DRM) memory is a kernel capability this port does not have; zero is "none of
  * the protection options", which is what this memory has. */
 - (NSUInteger)protectionOptions { return 0; }
+/* memory attribution to another task (IOGPUMetalResource): this driver's memory is not attributed per task */
+- (int)setOwnerWithIdentity:(unsigned int)identity { (void)identity; return 0; }
+/* a buffer here is never made over an IOSurface */
+- (id)iosurface { return nil; }
 /* The options before the device filtered them: the device filters nothing, so this is the
  * same answer -resourceOptions gives. */
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
@@ -5614,6 +5779,8 @@ rm_offered(const char *process, char *why, size_t why_size)
 - (void)waitUntilComplete        { }
 - (BOOL)isPurgeable              { return NO; }
 - (NSUInteger)protectionOptions  { return 0; }
+/* memory attribution to another task (IOGPUMetalResource): this driver's memory is not attributed per task */
+- (int)setOwnerWithIdentity:(unsigned int)identity { (void)identity; return 0; }
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
 /* Zero is "not rotated": this texture is not a rotated view of a display surface, which is
  * the only thing in Metal that sets this. */
@@ -6447,6 +6614,18 @@ rw_mps_facts(id commandBuffer, id device)
 - (NSUInteger)protectionOptions
 {
 	return _protectionOptions;
+}
+
+/*
+ * Boot #34: the window server sends this to its command buffers (which tasks the GPU work is done for, for
+ * Apple's accounting); _MTLCommandBuffer's own version is abstract (see rw_install_fallbacks). This driver has
+ * no per-task GPU accounting, so the list is accepted and not kept.
+ */
+- (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count
+{
+	(void)ids;
+	RW_ONCE('I', "CMD", "command buffers are given responsible task IDs (%lu); this driver keeps no per-task "
+		"GPU accounting, so they are accepted and not kept\n", (unsigned long)count);
 }
 
 - (instancetype)initWithRedwoodQueue:(RedwoodMetalCommandQueue *)queue
