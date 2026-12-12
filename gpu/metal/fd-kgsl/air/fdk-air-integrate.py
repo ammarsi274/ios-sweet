@@ -31,6 +31,8 @@ shutil.copy(os.path.join(fdk, "air", "fdk_air_screen.h"), air)
 shutil.copy(os.path.join(fdk, "air", "fdk_air_resolve_test.c"), air)
 # ours: the whole celosia frame (boot #28 follow-up)
 shutil.copy(os.path.join(fdk, "air", "fdk_air_celosia_test.c"), air)
+# ours: every QuartzCore shader through ir3 on the Adreno, one child process each (boot #35 follow-up)
+shutil.copy(os.path.join(fdk, "air", "fdk_air_qc_test.c"), air)
 
 # 2. options
 patch(os.path.join(mesa, "meson.options"), "option(\n  'freedreno-kmds',",
@@ -944,5 +946,154 @@ air2nir_fc_override(struct air_constant_value *fc, unsigned n)
     _k = _t.rfind("\nstatic ", 0, _j)
     _t = _t[:_k] + "\n" + _helper + _t[_k:]
     open(a2t, "w").write(_t)
+
+# 21. An exact ffma reaches ir3, which has no fused multiply-add and aborts on it (boot #35: backboardd, twice,
+#     "Unhandled ALU op: ffma" in a 16-bit fragment shader -- TdkfBvcmA3Xhfc_IsrcM1 and the Liquid Glass shader
+#     glass_background_cr_lph; ir3_context_error is an assertion in this -Db_ndebug=false build). The translator
+#     emits nir_ffma for llvm.fmuladd, air.fma/fast_fma/mad and inside fmod. This Mesa only lowers the WEAK form:
+#     ir3 sets float_mul_add = has_fmad | fuse, nir_opt_algebraic turns ffma_weak into fmul + fadd, and its late
+#     pass fuses those into ir3's own fmad. So, before the driver sees the shader, every ffma of a bit size the
+#     screen has no fused multiply-add for becomes ffma_weak. A screen that has one keeps its ffma.
+am = os.path.join(air, "air_metal.c")
+patch(am, "static void\nfinalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)\n{\n",
+      """/* step 21 (fdk-air-integrate.py) */
+static bool
+fdk_weaken_ffma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   const nir_shader_compiler_options *o = data;
+   if (alu->op != nir_op_ffma)
+      return false;
+   unsigned bits = alu->def.bit_size;
+   unsigned muladd = bits == 16 ? o->float_mul_add16 : bits == 64 ? o->float_mul_add64 : o->float_mul_add32;
+   if (muladd & nir_float_muladd_support_has_ffma)
+      return false;
+   alu->op = nir_op_ffma_weak;
+   return true;
+}
+
+static bool
+fdk_weaken_ffma(nir_shader *nir, const nir_shader_compiler_options *o)
+{
+   if (!o)
+      return false;
+   return nir_shader_alu_pass(nir, fdk_weaken_ffma_instr, nir_metadata_all, (void *)o);
+}
+
+static void
+finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+{
+   NIR_PASS(_, nir, fdk_weaken_ffma, screen->nir_options[nir->info.stage]);   /* step 21 */
+""", "fdk_weaken_ffma_instr")
+
+# 22. A texture over a buffer (-[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]) handed the buffer's memory
+#     over as a dma-buf, and the KGSL backend has no dma-buf export (kgsl_bo_dmabuf: -ENOSYS, "fd_bo_dmabuf:573:
+#     failed to get dmabuf fd: -78" on iOS), so every such texture was refused and backboardd crashed on the nil
+#     (boot #35, sig 11). Buffer and texture are on ONE screen, so the GEM-style handle is enough: freedreno's
+#     WINSYS_HANDLE_TYPE_KMS gives fd_bo_handle(bo) and takes it back through fd_bo_from_handle, which finds the
+#     same fd_bo in the device's handle table and takes a reference -- one memory, no export, no kernel call.
+patch(am, """   struct winsys_handle out = { .type = WINSYS_HANDLE_TYPE_FD };
+   if (device->software || !device->screen->resource_get_handle ||""",
+      """   struct winsys_handle out = { .type = WINSYS_HANDLE_TYPE_KMS };   /* step 22 */
+   if (device->software || !device->screen->resource_get_handle ||""", "WINSYS_HANDLE_TYPE_KMS };   /* step 22 */")
+patch(am, """      struct winsys_handle whandle = {
+         .type = WINSYS_HANDLE_TYPE_FD,
+         .handle = (unsigned) import->id,""",
+      """      struct winsys_handle whandle = {
+         /* step 22: a buffer of this device comes as its handle, an IOSurface as its ID */
+         .type = import->kind && !strcmp(import->kind, "buffer") ? WINSYS_HANDLE_TYPE_KMS : WINSYS_HANDLE_TYPE_FD,
+         .handle = (unsigned) import->id,""", "a buffer of this device comes as its handle")
+
+# 23. 16-bit (and 8-bit) image and storage-buffer data on the Adreno 5xx. ir3's a4xx/a5xx path has no half
+#     registers on these: ldgb (load_ssbo) is always TYPE_U32, ldib/stib take full registers only (ir3's own
+#     nir_opt_16bit_tex_image is a6xx-only: "blob dumps have no half regs on pixel 2's ldib or stib"). The
+#     translator emits them at the data's own width -- a half texture read/write, a `device half *` load -- and
+#     ir3_validate (this build keeps assertions) stopped 18 of QuartzCore's iOS 27 functions on the Adreno in
+#     TWRP (air_qc_test, 2026-12-12: p3_clamp, edr_*, color_edr, stroke_*, fixed_vert_*_gen, buffer_image_blit,
+#     inplace_copy). So, before the driver: image loads and stores of 16-bit data move 32-bit data and convert
+#     beside them (the format still decides what is in memory), and every storage-buffer access is 32 bits wide
+#     (nir_lower_mem_access_bit_sizes: aligned words and shifts for loads, atomics for a store narrower than a
+#     word). A screen with 16-bit storage does not need it and is not harmed by it.
+# 24. air.point_coord: ir3 has no load_point_coord ("Unhandled intrinsic type", fixed_frag_lph_cph/_cpf aborted
+#     on the Adreno). Gallium takes gl_PointCoord as the PNTC varying (rasterizer sprite_coord_enable), so it
+#     becomes one, as [[position]] becomes POS above for a screen that wants that.
+patch(am, "static void\nfinalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)\n{\n   NIR_PASS(_, nir, fdk_weaken_ffma, screen->nir_options[nir->info.stage]);   /* step 21 */\n",
+      """/* step 23 (fdk-air-integrate.py) */
+static bool
+fdk_widen_image16_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   switch (in->intrinsic) {
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_bindless_image_load: {
+      if (in->def.bit_size != 16)
+         return false;
+      nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_dest_type(in));
+      if (t == nir_type_invalid)
+         t = nir_type_uint;
+      in->def.bit_size = 32;
+      nir_intrinsic_set_dest_type(in, t | 32);
+      b->cursor = nir_after_instr(&in->instr);
+      nir_def *n = t == nir_type_float ? nir_f2f16(b, &in->def) : nir_u2u16(b, &in->def);
+      nir_def_rewrite_uses_after(&in->def, n);
+      return true;
+   }
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store: {
+      nir_def *v = in->src[3].ssa;
+      if (v->bit_size != 16)
+         return false;
+      nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_src_type(in));
+      if (t == nir_type_invalid)
+         t = nir_type_uint;
+      b->cursor = nir_before_instr(&in->instr);
+      nir_def *w = t == nir_type_float ? nir_f2f32(b, v) : t == nir_type_int ? nir_i2i32(b, v) : nir_u2u32(b, v);
+      nir_src_rewrite(&in->src[3], w);
+      nir_intrinsic_set_src_type(in, t | 32);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static nir_mem_access_size_align
+fdk_ssbo_words(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, uint32_t align_mul,
+               uint32_t align_offset, bool offset_is_const, enum gl_access_qualifier access,
+               const void *cb_data)
+{
+   if (bit_size >= 32)
+      return (nir_mem_access_size_align){
+         .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)), .bit_size = bit_size,
+         .align = MIN2(bit_size / 8, 4), .shift = nir_mem_access_shift_method_scalar };
+   return (nir_mem_access_size_align){
+      .num_components = MAX2(1, MIN2(DIV_ROUND_UP(bytes, 4), 4)), .bit_size = 32, .align = 4,
+      .shift = nir_mem_access_shift_method_scalar };
+}
+
+static bool
+fdk_widen_mem16(nir_shader *nir)
+{
+   bool progress = nir_shader_intrinsics_pass(nir, fdk_widen_image16_instr, nir_metadata_control_flow, NULL);
+   const nir_lower_mem_access_bit_sizes_options opts = {
+      .callback = fdk_ssbo_words, .modes = nir_var_mem_ssbo,
+      .may_lower_unaligned_stores_to_atomics = true };
+   progress |= nir_lower_mem_access_bit_sizes(nir, &opts);
+   return progress;
+}
+
+static void
+finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+{
+   NIR_PASS(_, nir, fdk_weaken_ffma, screen->nir_options[nir->info.stage]);   /* step 21 */
+   NIR_PASS(_, nir, fdk_widen_mem16);   /* step 23 */
+   /* step 24: gl_PointCoord as the PNTC varying */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      static const nir_lower_sysvals_to_varyings_options pntc_opts = { .point_coord = true };
+      if (nir_lower_sysvals_to_varyings(nir, &pntc_opts)) {
+         nir_foreach_shader_in_variable(var, nir)
+            if (var->data.location == VARYING_SLOT_PNTC)
+               var->data.driver_location = nir->num_inputs++;
+      }
+   }
+""", "fdk_widen_image16_instr")
 
 print("air integrated into", mesa)

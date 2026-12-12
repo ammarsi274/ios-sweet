@@ -423,6 +423,22 @@ int host_thread_detach(uint64_t h)
 	return r ? -lerr(r) : 0;
 }
 
+typedef struct { long sig; char opaque[56]; } pthread_mutex_t;
+int pthread_mutex_lock(pthread_mutex_t *);
+int pthread_mutex_unlock(pthread_mutex_t *);
+/* PTHREAD_RECURSIVE_MUTEX_INITIALIZER: _PTHREAD_RECURSIVE_MUTEX_SIG_init (libpthread pthread_impl.h) */
+static pthread_mutex_t host_big_lock = { 0x32AAABA2, { 0 } };
+
+void host_lock(void)
+{
+	pthread_mutex_lock(&host_big_lock);
+}
+
+void host_unlock(void)
+{
+	pthread_mutex_unlock(&host_big_lock);
+}
+
 uint64_t host_thread_self(void)
 {
 	return (uint64_t)(uintptr_t)pthread_self();

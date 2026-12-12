@@ -22,7 +22,10 @@ kgsl_bo_map_size(struct fd_bo *bo)
 static void *
 kgsl_bo_map(struct fd_bo *bo)
 {
-   return fdk_mmap(kgsl_bo_map_size(bo), bo->dev->fd, (uint64_t)bo->handle << 12);
+   /* MAP_FAILED, not NULL, on failure: freedreno's __fd_bo_map logs "mmap failed" only for MAP_FAILED and
+    * takes a NULL as a mapping (boot #35: a shader upload memcpy'd into NULL with nothing in the log) */
+   void *p = fdk_mmap(kgsl_bo_map_size(bo), bo->dev->fd, (uint64_t)bo->handle << 12);
+   return p ? p : (void *)-1;
 }
 
 static int

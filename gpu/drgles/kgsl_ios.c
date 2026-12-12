@@ -250,7 +250,7 @@ int kgsl_ios_faulted(void)
 #define NSURF 64
 static struct { int fd; uint32_t surface; } surfs[NSURF];
 
-int kgsl_ios_surface_fd(uint32_t surface)
+static int kgsl_ios_surface_fd_unlocked(uint32_t surface)
 {
 	for (int i = 0; i < NSURF; i++)
 		if (surfs[i].fd > 0 && surfs[i].surface == surface)
@@ -276,7 +276,7 @@ int kgsl_ios_surface_fd(uint32_t surface)
  * Returns the bytes cleaned (0: this process has not imported that surface).
  */
 static uint64_t surface_sync(uint32_t surface);
-uint64_t rwa_surface_sync(int surface_id)
+static uint64_t rwa_surface_sync_unlocked(int surface_id)
 {
 	return surface_id > 0 ? surface_sync((uint32_t)surface_id) : 0;
 }
@@ -327,7 +327,7 @@ static struct kdev *dev_of(int fd)
 	return 0;
 }
 
-int kgsl_open(int flags)
+static int kgsl_open_unlocked(int flags)
 {
 	struct kdev *d = 0;
 	for (int i = 0; i < NDEV && !d; i++)
@@ -389,7 +389,7 @@ int kgsl_is_fd(int fd)
 	return dev_of(fd) != 0;
 }
 
-int kgsl_close(int fd)
+static int kgsl_close_unlocked(int fd)
 {
 	struct kdev *d = dev_of(fd);
 	if (!d)
@@ -673,7 +673,7 @@ static uint32_t gpu_written[NSURF];
 static unsigned ngpu_written;
 static uint64_t cs_calls, cs_bytes, cs_ns;
 
-void kgsl_ios_surface_gpu_written(uint32_t surface)
+static void kgsl_ios_surface_gpu_written_unlocked(uint32_t surface)
 {
 	for (unsigned i = 0; i < ngpu_written; i++)
 		if (gpu_written[i] == surface)
@@ -702,7 +702,7 @@ void kgsl_ios_dirty_tracking(int on)
 	dirty_tracking = on;
 }
 
-void kgsl_ios_surface_dirty(uint32_t surface)
+static void kgsl_ios_surface_dirty_unlocked(uint32_t surface)
 {
 	if (!surface) {
 		dirty_all = 1;
@@ -735,7 +735,7 @@ static int64_t now_ns(void)
 	return host_clock(1, &t) ? 0 : t.sec * 1000000000 + t.nsec;
 }
 
-int kgsl_ios_cpu_sync(void)
+static int kgsl_ios_cpu_sync_unlocked(void)
 {
 	int err = 0, n = 0;
 	for (int k = 0; k < NDEV; k++) {	/* 1. the GPU is done with everything submitted so far */
@@ -778,7 +778,7 @@ int kgsl_ios_cpu_sync(void)
 	return err ? err : n;
 }
 
-const void *kgsl_ios_surface_va(uint32_t surface, uint64_t *size)
+static const void *kgsl_ios_surface_va_unlocked(uint32_t surface, uint64_t *size)
 {
 	for (int k = 0; k < NDEV; k++) {
 		struct kdev *d = &devs[k];
@@ -1115,11 +1115,17 @@ static long ioctl_(int fd, unsigned long req, void *arg)
 
 long kgsl_ioctl(int fd, unsigned long req, void *arg)
 {
+	/* a wait (DEVICE_WAITTIMESTAMP_CTXTID) blocks in the kernel and touches no table here: not under the lock */
+	int wait = TYPE(req) == KGSL_IOC_TYPE && NR(req) == 0x07;
+	if (wait)
+		return ioctl_(fd, req, arg);
+	host_lock();
 	if (ndefer)
 		defer_reap();
 	kgsl_cap_before(fd, req, arg);
 	long rc = ioctl_(fd, req, arg);
 	kgsl_cap_after(fd, req, arg, rc);
+	host_unlock();
 	return rc;
 }
 
@@ -1161,14 +1167,14 @@ static void *mmap_(void *addr, size_t len, int prot, int flags, int fd, long off
 	return (void *)(uintptr_t)o->va;	/* USE_CPU_MAP: the CPU address is the GPU address */
 }
 
-void *kgsl_mmap(void *addr, size_t len, int prot, int flags, int fd, long off, int *err)
+static void *kgsl_mmap_unlocked(void *addr, size_t len, int prot, int flags, int fd, long off, int *err)
 {
 	void *p = mmap_(addr, len, prot, flags, fd, off, err);
 	kgsl_cap_mmap(p, len, prot, flags, off);
 	return p;
 }
 
-int kgsl_munmap(void *addr, size_t len)
+static int kgsl_munmap_unlocked(void *addr, size_t len)
 {
 	uint64_t a = (uintptr_t)addr;
 	for (int k = 0; k < NDEV; k++) {
@@ -1217,4 +1223,90 @@ static uint64_t surface_sync(uint32_t surface)
 	if (n)
 		dsb_sy();
 	return n;
+}
+
+/*
+ * Boot #35 (2026-12-12): backboardd died of SIGSEGV in memcpy on freedreno's shader-compile thread
+ * (create_initial_variants_async -> ir3_shader_get_variant -> upload_shader_variant -> fd_bo_upload into a
+ * NULL map). Nothing here was locked, and freedreno calls GPUOBJ_ALLOC outside its own table lock, from that
+ * thread and from the render threads at once: obj_slot grows d->objs (alloc, copy, free) and hands out slots,
+ * so two threads could get one slot or lose an entry, and the mmap that follows finds no object. Every entry
+ * that reads or changes the tables now takes one recursive lock (host_darwin.c), the waits excepted.
+ */
+int kgsl_ios_surface_fd(uint32_t surface)
+{
+	host_lock();
+	int rv = kgsl_ios_surface_fd_unlocked(surface);
+	host_unlock();
+	return rv;
+}
+
+uint64_t rwa_surface_sync(int surface_id)
+{
+	host_lock();
+	uint64_t rv = rwa_surface_sync_unlocked(surface_id);
+	host_unlock();
+	return rv;
+}
+
+int kgsl_open(int flags)
+{
+	host_lock();
+	int rv = kgsl_open_unlocked(flags);
+	host_unlock();
+	return rv;
+}
+
+int kgsl_close(int fd)
+{
+	host_lock();
+	int rv = kgsl_close_unlocked(fd);
+	host_unlock();
+	return rv;
+}
+
+void kgsl_ios_surface_gpu_written(uint32_t surface)
+{
+	host_lock();
+	kgsl_ios_surface_gpu_written_unlocked(surface);
+	host_unlock();
+}
+
+void kgsl_ios_surface_dirty(uint32_t surface)
+{
+	host_lock();
+	kgsl_ios_surface_dirty_unlocked(surface);
+	host_unlock();
+}
+
+int kgsl_ios_cpu_sync(void)
+{
+	host_lock();
+	int rv = kgsl_ios_cpu_sync_unlocked();
+	host_unlock();
+	return rv;
+}
+
+const void *kgsl_ios_surface_va(uint32_t surface, uint64_t *size)
+{
+	host_lock();
+	const void *rv = kgsl_ios_surface_va_unlocked(surface, size);
+	host_unlock();
+	return rv;
+}
+
+void *kgsl_mmap(void *addr, size_t len, int prot, int flags, int fd, long off, int *err)
+{
+	host_lock();
+	void *rv = kgsl_mmap_unlocked(addr, len, prot, flags, fd, off, err);
+	host_unlock();
+	return rv;
+}
+
+int kgsl_munmap(void *addr, size_t len)
+{
+	host_lock();
+	int rv = kgsl_munmap_unlocked(addr, len);
+	host_unlock();
+	return rv;
 }

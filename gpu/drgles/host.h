@@ -57,6 +57,8 @@ int host_thread_create(void *(*fn)(void *), void *arg, size_t stack, uint64_t *h
 int host_thread_join(uint64_t handle, void **ret);
 int host_thread_detach(uint64_t handle);
 uint64_t host_thread_self(void);
+void host_lock(void);	/* one recursive process-wide lock (kgsl_ios.c's tables); iOS host only */
+void host_unlock(void);
 __attribute__((noreturn)) void host_thread_exit(void *ret);
 void *host_tls_get(void);	/* one pointer per thread, for the bionic layer */
 void host_tls_set(void *p);
