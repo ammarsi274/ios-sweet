@@ -2056,6 +2056,192 @@ static void gpu_fail_dump(struct drgpu *g)
 	flush();
 }
 
+#ifdef DRG_GPU_STRESS
+/*
+ * G4 7 (boot #37: 46 CP faults, opcodes like 0x00fcfcfc read where the CPU saw commands, starting when a second
+ * process drew beside backboardd; boot #36, one process, faulted once; Linux KGSL with the same Mesa streams and 4
+ * processes: none). The iOS pattern on the core alone: two process spaces submit back to back in turn; every
+ * submit's IB1 and IB2 are pages the CPU just rewrote (first with stale "pixels", then with the commands), slots
+ * reused once their submit retired; the IB2's target page is re-mapped to other pages at the same GPU address
+ * (Mesa freeing and allocating). Variants: 0 = both spaces as XNU does it now; 1 = one space only (control);
+ * 2 = both spaces, and before each change of space the CPU waits until the GPU is idle (candidate fix).
+ * A variant passes with no CP error and every value the IB2s wrote found where it belongs.
+ * Run g47-run1 (2026-12-12, logs/b37/g47-run1.txt): variant 0 PASS and 1 PASS, 3000 submits each, no CP error,
+ * every value right; variant 2 reported 0x1448 wrong values in space a, all from s7_check walking back into the
+ * earlier variants' results (fixed since: it stops at the variant's first timestamp). So the GPU switches spaces
+ * correctly back to back; boot #37's faults are not the space switch.
+ */
+#define S7_SLOTS	16
+#define S7_N		3000
+#define S7_IB1		0x710000000ULL
+#define S7_IB2		0x710100000ULL
+#define S7_RES		0x710200000ULL
+#define S7_DATA		0x710300000ULL
+#define S7_PIX		0x00fcfcfcU
+struct s7_space {
+	struct drgpu_space *s;
+	uint32_t ctx, t, magic;
+	struct drgpu_mem ib1[S7_SLOTS], ib2[S7_SLOTS], res, data[2];
+	unsigned cur_data;
+};
+static int s7_setup(struct drgpu *g, struct s7_space *x)
+{
+	int rc = 0;
+	for (unsigned k = 0; k < S7_SLOTS; k++) {
+		rc |= c_alloc(0, 0x1000, 0x1000, &x->ib1[k]) | c_alloc(0, 0x1000, 0x1000, &x->ib2[k]);
+		if (!rc)
+			rc |= drgpu_map(g, x->s, S7_IB1 + k * 0x1000ULL, x->ib1[k].pa, 0x1000, 1) |
+			      drgpu_map(g, x->s, S7_IB2 + k * 0x1000ULL, x->ib2[k].pa, 0x1000, 1);
+	}
+	rc |= c_alloc(0, 0x8000, 0x1000, &x->res) | c_alloc(0, 0x1000, 0x1000, &x->data[0]) |
+	      c_alloc(0, 0x1000, 0x1000, &x->data[1]);
+	if (!rc)
+		rc |= drgpu_map(g, x->s, S7_RES, x->res.pa, 0x8000, 0) | drgpu_map(g, x->s, S7_DATA, x->data[0].pa, 0x1000, 0);
+	x->cur_data = 0;
+	return rc | drgpu_tlb_flush(g);
+}
+static void s7_fill(volatile uint32_t *p, uint32_t v)
+{
+	for (unsigned i = 0; i < 1024; i++)
+		p[i] = v;
+}
+/* one submit of space x; 0 on success */
+static int s7_submit(struct drgpu *g, struct s7_space *x, uint32_t it)
+{
+	uint32_t t = ++x->t, k = t % S7_SLOTS;
+	if (t > S7_SLOTS && drgpu_wait(g, x->ctx, t - S7_SLOTS, 2000000))
+		return -1;	/* the slot's last submit never retired */
+	if (t % 8 == 0) {	/* Mesa frees the data object and gets other pages at the same address */
+		if (drgpu_wait(g, x->ctx, t - 1, 2000000))
+			return -2;
+		drgpu_unmap(g, x->s, S7_DATA, 0x1000);
+		if (drgpu_tlb_flush(g))
+			return -3;
+		x->cur_data ^= 1;
+		s7_fill(x->data[x->cur_data].va, S7_PIX);
+		if (drgpu_map(g, x->s, S7_DATA, x->data[x->cur_data].pa, 0x1000, 0))
+			return -4;
+	}
+	volatile uint32_t *i1 = x->ib1[k].va, *i2 = x->ib2[k].va;
+	s7_fill(i1, S7_PIX);	/* what the pages held before: "pixels" */
+	s7_fill(i2, S7_PIX);
+	__asm__ volatile("dsb sy" ::: "memory");
+	uint32_t n = 0, v = it ^ x->magic;
+	uint64_t r = S7_RES + (t % 4096) * 4ULL;
+	i2[n++] = pkt7(CP_MEM_WRITE, 3), i2[n++] = (uint32_t)r, i2[n++] = (uint32_t)(r >> 32), i2[n++] = v;
+	i2[n++] = pkt7(CP_MEM_WRITE, 3), i2[n++] = (uint32_t)S7_DATA, i2[n++] = (uint32_t)(S7_DATA >> 32), i2[n++] = v;
+	i2[n++] = pkt7(CP_NOP, 200);	/* a body the CP must prefetch, as Mesa's state IB2s */
+	for (unsigned j = 0; j < 200; j++)
+		i2[n++] = S7_PIX;
+	i2[n++] = pkt7(CP_MEM_WRITE, 3), i2[n++] = (uint32_t)(r + 0x4000), i2[n++] = (uint32_t)((r + 0x4000) >> 32), i2[n++] = v;
+	uint32_t m = 0;
+	uint64_t a2 = S7_IB2 + k * 0x1000ULL;
+	i1[m++] = pkt7(CP_NOP, 31);
+	for (unsigned j = 0; j < 31; j++)
+		i1[m++] = S7_PIX;
+	i1[m++] = pkt7(CP_INDIRECT_BUFFER_PFE, 3), i1[m++] = (uint32_t)a2, i1[m++] = (uint32_t)(a2 >> 32), i1[m++] = n;
+	__asm__ volatile("dsb sy" ::: "memory");
+	struct drgpu_ib ib = { S7_IB1 + k * 0x1000ULL, m };
+	return drgpu_submit(g, x->s, x->ctx, &ib, 1, t) ? 0 : -5;
+}
+/* 0 = every value where it belongs */
+static uint32_t s7_check(struct s7_space *x, uint32_t t_start, uint32_t first_it, uint32_t step, uint32_t last_it)
+{
+	uint32_t bad = 0;
+	const volatile uint32_t *res = x->res.va;
+	/* the last min(t, 4096) submits of this space wrote it ^ magic at (t % 4096) */
+	uint32_t t = x->t, it = last_it;
+	for (uint32_t c = 0; c < 4096 && t > t_start && it >= first_it; c++, t--, it -= step)
+		bad += (res[t % 4096] != (it ^ x->magic)) + (res[4096 + t % 4096] != (it ^ x->magic));
+	const volatile uint32_t *d = x->data[x->cur_data].va;
+	bad += d[0] != (last_it ^ x->magic);
+	return bad;
+}
+static int g47_variant(struct drgpu *g, struct s7_space *a, struct s7_space *b, int variant)
+{
+	put("G4 7 variant ");
+	puthex((uint32_t)variant);
+	put(variant == 0 ? " (two spaces, back to back)\n" : variant == 1 ? " (one space, control)\n" :
+	    " (two spaces, CPU waits for idle at each change of space)\n");
+	flush();
+	gpu_irq_status = 0;
+	uint32_t cp0 = rd(GPU_REG(A5XX_CP_INTERRUPT_STATUS)), hw0 = rd(GPU_REG(A5XX_CP_HW_FAULT));
+	uint32_t t0a = a->t, t0b = b->t, it, err = 0, last_a = 0, last_b = 0;
+	struct s7_space *prev = 0;
+	uint64_t t_start = ticks();
+	for (it = 1; it <= S7_N && !err; it++) {
+		struct s7_space *x = variant == 1 || (it & 1) ? a : b;
+		if (variant == 2 && prev && prev != x) {
+			struct s7_space *p = prev;
+			if (drgpu_wait(g, p->ctx, p->t, 2000000)) {
+				err = 0x100;
+				break;
+			}
+		}
+		int rc = s7_submit(g, x, it);
+		if (rc)
+			err = 0x200 | (uint32_t)(-rc);
+		if (x == a)
+			last_a = it;
+		else
+			last_b = it;
+		prev = x;
+		if (rd(GPU_REG(A5XX_CP_INTERRUPT_STATUS)) != cp0 || rd(GPU_REG(A5XX_CP_HW_FAULT)) != hw0)
+			err |= 0x400;
+	}
+	int wa = drgpu_wait(g, a->ctx, a->t, 2000000), wb = b->t != t0b ? drgpu_wait(g, b->ctx, b->t, 2000000) : 0;
+	uint64_t frq;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+	uint64_t us = (ticks() - t_start) / (frq / 1000000);
+	uint32_t cpint = rd(GPU_REG(A5XX_CP_INTERRUPT_STATUS)), hwf = rd(GPU_REG(A5XX_CP_HW_FAULT));
+	uint32_t step = variant == 1 ? 1 : 2;
+	uint32_t bada = last_a ? s7_check(a, t0a, 1, step, last_a) : 0;
+	uint32_t badb = last_b ? s7_check(b, t0b, 2, 2, last_b) : 0;
+	lv("submits done", it - 1);
+	lv("space a submits", a->t - t0a);
+	lv("space b submits", b->t - t0b);
+	lv("loop error (0 = none)", err);
+	lv("wait a / b", (uint32_t)(wa | wb << 4));
+	lv("gpu irq status seen", gpu_irq_status);
+	lv("cp int status before", cp0);
+	lv("cp int status", cpint);
+	lv("cp hw fault", hwf);
+	lv("wrong values a", bada);
+	lv("wrong values b", badb);
+	lv("microseconds", (uint32_t)us);
+	int ok = !err && !wa && !wb && cpint == cp0 && hwf == hw0 && !bada && !badb;
+	put(ok ? "G4 7 variant PASS\n" : "G4 7 variant FAIL\n");
+	flush();
+	if (!ok) {
+		gpu_fail_dump(g);
+		/* recover as DrgGPU does: power cycle, CP restart */
+		lv("recover: power off", (uint32_t)drgpu_power_off(g));
+		lv("recover: resume", (uint32_t)drgpu_resume(g, 1));
+		wr(GPU_REG(A5XX_RBBM_INT_0_MASK), 0);
+	}
+	return ok;
+}
+static int g47_stress(struct drgpu *g)
+{
+	step("G4 7 stress: two process spaces back to back, fresh IBs, IB2 chains, re-mapped addresses");
+	static struct s7_space a, b;
+	a.s = &space_a, a.ctx = 8, a.magic = 0xa7000000;
+	b.s = &space_b, b.ctx = 9, b.magic = 0xb7000000;
+	int rc = drgpu_space_create(g, &space_b);
+	lv("space b create", (uint32_t)rc);
+	rc |= s7_setup(g, &a) | s7_setup(g, &b);
+	lv("setup rc", (uint32_t)rc);
+	if (rc)
+		return 0;
+	int r0 = g47_variant(g, &a, &b, 0);
+	int r1 = g47_variant(g, &a, &b, 1);
+	int r2 = g47_variant(g, &a, &b, 2);
+	lv("G4 7 results v0 v1 v2", (uint32_t)(r0 | r1 << 4 | r2 << 8));
+	con_str("G47", r0 ? "PASS" : (r2 ? "v0 FAIL v2 PASS" : "FAIL"));
+	return 1;	/* G4 7 reports; it does not fail G4 */
+}
+#endif
+
 static void g4_core(void)
 {
 	/* built at run time: the shim is not relocated, so no function pointers in static data */
@@ -2592,6 +2778,10 @@ static void g4_core(void)
 	} else {
 		pass = 0;
 	}
+#ifdef DRG_GPU_STRESS
+	if (pass)
+		pass &= g47_stress(g);
+#endif
 	put(pass ? "G4 RESULT: PASS (portable core: bring-up, all levels, Nokia work identical to Linux)\n"
 		 : "G4 RESULT: FAIL (see above)\n");
 	con_str("G4", pass ? "PASS" : "FAIL");

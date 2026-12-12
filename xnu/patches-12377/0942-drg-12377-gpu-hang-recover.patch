@@ -1,0 +1,78 @@
+xnu-12377 port: NEW: 0942: DRG GPU recovers a GPU that stops without an interrupt (iOS 27 boot #37 freeze).
+
+Proven (boot #37 kernel log logs/klog-boot37.txt, 2026-12-12):
+- After its 46th CP fault and recovery the GPU stopped with no CP_HW_ERROR or MISC_HANG_DETECT interrupt: from
+  then on every submit spun 2 s in ring_space and failed ("drgpu: ring full (wrap)", 98 times), every wait timed
+  out (-110), and nothing ever recovered: the screen froze, backboardd spent up to 54 of every 60 s in the kernel.
+- KGSL gives each command 2 s (adreno_drawobj_timeout) before it calls the GPU hung.
+Change: a submit that found no room in the ring for 2 s, or a wait of 2 s or more during which the ring's read
+pointer (the RPTR shadow the CP writes) never moved while work was queued, starts the fault recovery (power cycle,
+contexts with started work marked faulted, every timestamp retired). Userland (kgsl_ios.c) then revives the
+faulted contexts as after a CP fault.
+
+diff --git a/iokit/Kernel/arm/DrgGPU.cpp b/iokit/Kernel/arm/DrgGPU.cpp
+index 37c18e4acb493529986df62cb89a7c6f8a6b6494..80c362089d2760b87bee7a596f5ba8be3aed653b 100755
+--- a/iokit/Kernel/arm/DrgGPU.cpp
++++ b/iokit/Kernel/arm/DrgGPU.cpp
+@@ -218,6 +218,7 @@ private:
+ 	static void idleTimer(thread_call_param_t p0, thread_call_param_t p1);
+ 	static void dcvsTimer(thread_call_param_t p0, thread_call_param_t p1);
+ 	static void recover(thread_call_param_t p0, thread_call_param_t p1);
++	void hangCheck(uint32_t rptr0, const char *why);
+ 
+ 	/* used by the user client, lock held unless noted */
+ 	int ctxCreate(DrgGPUUserClient *owner, uint32_t flags);
+@@ -1293,6 +1294,25 @@ DrgGPU::recover(thread_call_param_t p0, thread_call_param_t p1 __unused)
+ 	IOLockUnlock(me->fLock);
+ }
+ 
++/*
++ * Boot #37: after its 46th fault the GPU stopped with no CP_HW_ERROR or HANG_DETECT interrupt. Every submit then
++ * found the ring full for 2 s and failed, every wait timed out, and nothing recovered: the screen froze. A ring
++ * whose read pointer did not move for a whole 2 s wait while work was queued, or a submit that found no room for
++ * 2 s, is a hang (KGSL gives a command 2 s too, adreno_drawobj_timeout): recover as for a fault. No lock needed:
++ * reads of the RPTR shadow and the write pointer, and the same cmpxchg the interrupt uses.
++ */
++void
++DrgGPU::hangCheck(uint32_t rptr0, const char *why)
++{
++	uint32_t r = *(volatile uint32_t *)fG.scratch.va;
++	uint32_t w = *(volatile uint32_t *)&fG.ring_w;
++	if (fG.powered && fG.cp_running && r == rptr0 && r != w &&
++	    os_atomic_cmpxchg(&fFaultStatus, 0u, 1u | INT_MISC_HANG_DETECT, acq_rel)) {
++		IOLog("DRG GPU: %s: the ring stopped at dword 0x%x (written to 0x%x) for 2 s, recovering\n", why, r, w);
++		thread_call_enter(fRecoverCall);
++	}
++}
++
+ /* ---- contexts and submissions ---- */
+ 
+ int
+@@ -1328,12 +1348,16 @@ IOReturn
+ DrgGPU::waitTs(uint32_t id, uint32_t ts, uint32_t ms)
+ {
+ 	uint64_t deadline = drg_gpu_deadline_ms(ms);
++	uint32_t rptr0 = *(volatile uint32_t *)fG.scratch.va;
+ 	for (;;) {
+ 		if (ctxRetired(id, ts)) {
+ 			return kIOReturnSuccess;
+ 		}
+ 		uint64_t now = mach_absolute_time();
+ 		if (now >= deadline) {
++			if (ms >= 2000) {
++				hangCheck(rptr0, "wait");
++			}
+ 			return kIOReturnTimeout;
+ 		}
+ 		uint64_t slice = drg_gpu_deadline_ms(100);      /* a lost interrupt costs 100 ms, not a hang */
+@@ -1411,6 +1435,10 @@ DrgGPU::submit(DrgGPUUserClient *c, uint32_t ctx, uint32_t flags, uint32_t *ts,
+ 	}
+ 	if (drgpu_submit_ex(&fG, &c->fSpace, ctx, kib, n, *ts, sflags) == 0) {
+ 		IOLog("DRG GPU: submit failed: %s\n", drgpu_err(&fG));
++		if (fG.cp_running && os_atomic_cmpxchg(&fFaultStatus, 0u, 1u | INT_MISC_HANG_DETECT, acq_rel)) {
++			IOLog("DRG GPU: no room in the ring for 2 s, recovering\n");
++			thread_call_enter(fRecoverCall);	/* runs once this submit drops the lock */
++		}
+ 		return kIOReturnNoResources;
+ 	}
+ 	fCtx[ctx].ts = *ts;

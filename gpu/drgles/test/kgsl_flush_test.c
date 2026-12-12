@@ -110,7 +110,7 @@ static int rec_at(size_t *pos, struct rec *r)
 
 /* object contents as the capture last saw them (by capture id), and their addresses */
 #define NOBJ 1024
-static struct cobj { uint32_t id; int live, import; uint64_t va, size; uint8_t *data; uint64_t dlen; } cobjs[NOBJ];
+static struct cobj { uint32_t id; int live, import; uint64_t va, size; uint8_t *data; uint64_t dlen; int mapped; } cobjs[NOBJ];
 static unsigned ncobj;
 
 static struct cobj *cobj_va(uint64_t va)
@@ -134,6 +134,7 @@ static struct cobj *cobj_id(uint32_t id)
 static uint64_t pend_va, pend_size;
 static uint32_t pend_id;
 static int submits_seen;
+static unsigned mapped_flushes;
 static struct { uint64_t ctx, ts; unsigned nfl_at; } waits[16];
 static unsigned nwaits;
 static int wait_rc;
@@ -307,7 +308,16 @@ static struct stats replay(int selfmode, int mode, int *nsub_out, unsigned *dela
 			struct gpuobj_alloc b = { a.size, a.flags, 0, 0, 0, 0, 0 };
 			CHECK(kgsl_ioctl(fd, 0xc0300945, &b) == 0 && b.id == a.id);
 			CHECK(ncobj < NOBJ);
-			cobjs[ncobj++] = (struct cobj){ a.id, 1, 0, va, a.mmapsize, 0, 0 };
+			cobjs[ncobj++] = (struct cobj){ a.id, 1, 0, va, a.mmapsize, 0, 0, 0 };
+		} else if (r.type == CAP_MAP) {	/* the driver's mmap of an object: the CPU may write it from now on */
+			uint64_t v[3];
+			memcpy(v, r.p, sizeof(v));
+			struct cobj *o = cobj_id((uint32_t)(v[0] >> 12));
+			int err = 0;
+			if (o && o->live) {
+				CHECK(kgsl_mmap(0, v[2], 3, 1, fd, (long)v[0], &err) == (void *)(uintptr_t)o->va && err == 0);
+				o->mapped = 1;
+			}
 		} else if (r.type == CAP_FREE) {
 			uint32_t id;
 			memcpy(&id, r.p, 4);
@@ -336,7 +346,7 @@ static struct stats replay(int selfmode, int mode, int *nsub_out, unsigned *dela
 				CHECK(kgsl_ioctl(fd, 0xc0200948, &im) == 0 && im.id == 9999);
 				CHECK(range_flushed(IMPORT_VA, IMPORT_SIZE));	/* r25: once, whole, at import */
 				CHECK(ncobj < NOBJ);
-				cobjs[ncobj++] = (struct cobj){ 9999, 1, 1, IMPORT_VA, IMPORT_SIZE, 0, 0 };
+				cobjs[ncobj++] = (struct cobj){ 9999, 1, 1, IMPORT_VA, IMPORT_SIZE, 0, 0, 0 };
 				imported = 1;
 			}
 			struct gpu_command c;
@@ -375,6 +385,23 @@ static struct stats replay(int selfmode, int mode, int *nsub_out, unsigned *dela
 					CHECK(o && !o->import);
 				}
 				CHECK(s.refs_out == 0 && s.ib2_out == 0);
+			}
+			if (mode == KGSL_IOS_FLUSH_MAPPED) {	/* boot #38: IB1s + every live mapped object, nothing unmapped */
+				for (unsigned i = 0; i < ncobj; i++)
+					if (cobjs[i].live && !cobjs[i].import && cobjs[i].mapped)
+						CHECK(range_flushed(cobjs[i].va, cobjs[i].size));
+				for (unsigned i = 0; i < nfl; i++) {
+					struct cobj *o = cobj_va(fl[i].a);
+					CHECK(o && !o->import);
+					int in_ib = 0;
+					for (uint32_t k = 0; k < c.numcmds; k++) {
+						struct command_object co;
+						memcpy(&co, lists + k * c.cmdsize, sizeof(co));
+						in_ib |= fl[i].a >= co.gpuaddr && fl[i].a < co.gpuaddr + co.size;
+					}
+					CHECK(o && (o->mapped || in_ib));	/* an unmapped object only for its IB1 lines */
+				}
+				mapped_flushes += nfl;
 			}
 			if (mode == KGSL_IOS_DELAY) {
 				CHECK(nfl == 0);
@@ -519,7 +546,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: %s CAPTURE.bin\n", argv[0]);
 		return 2;
 	}
-	CHECK(kgsl_ios_flush_mode() == KGSL_IOS_FLUSH_ALL);	/* r25 default, before anything sets a mode */
+	CHECK(kgsl_ios_flush_mode() == KGSL_IOS_FLUSH_MAPPED);	/* boot #38 default, before anything sets a mode */
 	FILE *f = fopen(argv[1], "rb");
 	if (!f) {
 		perror(argv[1]);
@@ -537,11 +564,12 @@ int main(int argc, char **argv)
 		{ DRG_MODE_FLUSHALL, KGSL_IOS_FLUSH_ALL, "flushall (mode 16)" },
 		{ 0, KGSL_IOS_FLUSH_IBS, "IB1 only (r23, mode 4)" },
 		{ DRG_MODE_DELAY, KGSL_IOS_DELAY, "delay (mode 32)" },
+		{ 0, KGSL_IOS_FLUSH_MAPPED, "mapped objects (boot #38 default)" },
 	};
-	struct stats st[3];
-	int nsub[3];
-	unsigned dbad[3];
-	for (int m = 0; m < 3; m++) {
+	struct stats st[4];
+	int nsub[4];
+	unsigned dbad[4];
+	for (int m = 0; m < 4; m++) {
 		printf("mode %s:\n", modes[m].name);
 		quiet = 0;
 		st[m] = replay(modes[m].self, modes[m].mode, &nsub[m], &dbad[m]);
@@ -555,6 +583,10 @@ int main(int argc, char **argv)
 	CHECK(st[0].refs_out == 0 && st[0].ib2_out == 0);	/* flushall covers everything */
 	CHECK(st[1].refs_out > 0);			/* r23's IB1-only flush misses refs: the check has teeth */
 	CHECK(dbad[2] == 0);				/* delay: >= 2 ms before every submit */
+	CHECK(nsub[3] == nsub[0] && mapped_flushes > 0);	/* mapped mode ran every submit and flushed */
+	CHECK(st[3].ib2_out == 0);			/* every IB2 and draw-state group lies in a mapped object */
+	printf("mapped mode: %u flush ranges over %d submits; IB2/groups outside its flushed set: %u\n",
+	       mapped_flushes, nsub[3], st[3].ib2_out);
 	sync_tests();
 
 	printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);

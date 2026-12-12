@@ -125,7 +125,7 @@ int main(void)
 	int fd = kgsl_open(0x80002);
 	CHECK(fd == 7 && kgsl_is_fd(7) && opened == 1);
 	CHECK(set_options == DRGPU_UC_OPT_KGSL_PREEMPT);	/* framing set on the new connection */
-	CHECK(kgsl_ios_flush_mode() == (flush_file ? KGSL_IOS_FLUSH_ALL : KGSL_IOS_FLUSH_IBS));	/* boot #37 default */
+	CHECK(kgsl_ios_flush_mode() == (flush_file ? KGSL_IOS_FLUSH_ALL : KGSL_IOS_FLUSH_MAPPED));	/* boot #38 default */
 
 	uint32_t ss[4] = { 0 };
 	CHECK(kgsl_ioctl(fd, 0xc0100940, ss) == 0 && ss[0] == 1);	/* SYNCSOURCE_CREATE */

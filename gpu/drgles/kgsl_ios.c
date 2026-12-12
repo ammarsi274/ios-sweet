@@ -102,6 +102,7 @@ struct kobj {
 	uint64_t flags;		/* as GPUOBJ_INFO reports them */
 	uint32_t imports;	/* an imported IOSurface: imports still holding it */
 	uint32_t surface;	/* its IOSurface id */
+	uint8_t mapped;		/* the process mmap()ed it: the CPU may write it (FLUSH_MAPPED) */
 };
 
 #define NDEV 4
@@ -186,7 +187,13 @@ void kgsl_ios_readback(int mode)
  * FLUSH_ALL_FILE, if a process can open it, brings FLUSH_ALL back without a
  * rebuild (first kgsl_open of the process; kgsl_ios_flush overrides it).
  */
-static int opt_flush = KGSL_IOS_FLUSH_IBS, flush_chosen, flush_file_checked;
+/*
+ * Default since boot #38 (2026-12-12): FLUSH_MAPPED. Boot #37 ran FLUSH_IBS: 46 CP faults (opcodes such as
+ * 0x00fcfcfc read where the CPU saw commands, mostly inside IB2s), against 1 in boot #36 under FLUSH_ALL. The
+ * CPU writes GPU memory only through the objects this process mmap()ed (Mesa maps an object on its first CPU
+ * access); render targets and other GPU-only objects, most of the bytes, are never mapped and never cleaned.
+ */
+static int opt_flush = KGSL_IOS_FLUSH_MAPPED, flush_chosen, flush_file_checked;
 #define FLUSH_ALL_FILE "/private/var/db/drgkgsl-flush-all"
 void kgsl_ios_flush(int mode)
 {
@@ -463,7 +470,7 @@ static long gpuobj_alloc(struct kdev *d, struct gpuobj_alloc *a)
 	int rc = call(d, DRGPU_UC_OBJ_ALLOC, in, 2, 0, 0, out, 3, 0, 0);
 	if (rc)
 		return rc;
-	*o = (struct kobj){ (uint32_t)out[0], 1, 0, out[1], out[2], a->flags, 0, 0 };
+	*o = (struct kobj){ (uint32_t)out[0], 1, 0, out[1], out[2], a->flags, 0, 0, 0 };
 	a->id = (uint32_t)out[0];
 	a->size = out[2];
 	a->mmapsize = out[2];
@@ -519,7 +526,7 @@ static long gpuobj_import(struct kdev *d, struct gpuobj_import *im)
 		align++;
 	uint64_t flags = (im->flags & ~(KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_MEMALIGN_MASK | KGSL_MEMFLAGS_USERMEM_MASK)) |
 			 KGSL_MEMFLAGS_USERMEM_ION | (uint64_t)align << 16;
-	*o = (struct kobj){ (uint32_t)out[0], 1, 0, out[1], out[2], flags, 1, surface };
+	*o = (struct kobj){ (uint32_t)out[0], 1, 0, out[1], out[2], flags, 1, surface, 0 };
 	/*
 	 * Before the GPU first touches it: clean+invalidate its lines (dirty lines
 	 * from whoever wrote it through a cached alias, e.g. the kernel zeroing a
@@ -849,6 +856,32 @@ static int64_t now_ns(void)
 	return host_clock(1, &t) ? 0 : t.sec * 1000000000 + t.nsec;
 }
 
+/*
+ * Boot #38 measurement riding with FLUSH_MAPPED: every 10 s a process that submitted logs what the cleaning
+ * before its submits cost (bytes and time), so the next boot tells whether the mapped set stays small.
+ */
+static uint64_t fls_n, fls_bytes, fls_max;
+static int64_t fls_ns, fls_last;
+static void flush_stats(int64_t t0, uint64_t bytes)
+{
+	int64_t t1 = now_ns();
+	fls_n++;
+	fls_bytes += bytes;
+	fls_ns += t1 - t0;
+	if (bytes > fls_max)
+		fls_max = bytes;
+	if (!fls_last)
+		fls_last = t1;
+	if (t1 - fls_last >= 10000000000LL) {
+		host_log("drgles: flush mode %d: %llu submits in %.1f s, %llu KiB cleaned (%llu KiB at most), %.1f ms\n",
+			 opt_flush, (unsigned long long)fls_n, (t1 - fls_last) / 1e9, (unsigned long long)(fls_bytes >> 10),
+			 (unsigned long long)(fls_max >> 10), fls_ns / 1e6);
+		fls_n = fls_bytes = fls_max = 0;
+		fls_ns = 0;
+		fls_last = t1;
+	}
+}
+
 static int kgsl_ios_cpu_sync_unlocked(void)
 {
 	int err = 0, n = 0;
@@ -982,20 +1015,27 @@ static long gpu_command(struct kdev *d, struct gpu_command *c)
 	 * FLUSH_ALL also covers every live non-import object (IB2s, state), DELAY
 	 * none of it (see kgsl_ios_flush).
 	 */
+	int64_t fl_t0 = now_ns();
+	uint64_t fl_bytes = 0;
 	if (opt_flush != KGSL_IOS_DELAY) {
-		for (unsigned k = 0; k < n; k++)
+		for (unsigned k = 0; k < n; k++) {
 			flush_range(ibs[k].gpuaddr, ibs[k].bytes);
+			fl_bytes += ibs[k].bytes;
+		}
 	}
-	if (opt_flush == KGSL_IOS_FLUSH_ALL) {
+	if (opt_flush == KGSL_IOS_FLUSH_ALL || opt_flush == KGSL_IOS_FLUSH_MAPPED) {
 		for (uint32_t i = 0; i < d->nobjs; i++) {
 			struct kobj *o = &d->objs[i];
-			if (o->live && !o->imports)
+			if (o->live && !o->imports && (opt_flush == KGSL_IOS_FLUSH_ALL || o->mapped)) {
 				flush_range(o->va, o->size);
+				fl_bytes += o->size;
+			}
 		}
 	}
 #if defined(__aarch64__)
 	__asm__ volatile("dsb sy" ::: "memory");
 #endif
+	flush_stats(fl_t0, fl_bytes);
 	if (opt_flush == KGSL_IOS_DELAY)
 		spin_ns(DELAY_NS);
 	(void)opt_dsb;
@@ -1289,6 +1329,7 @@ static void *mmap_(void *addr, size_t len, int prot, int flags, int fd, long off
 	if (!o || len > o->size || ((flags & LINUX_MAP_FIXED) && (uintptr_t)addr != o->va))
 		return (void *)-1;
 	*err = 0;
+	o->mapped = 1;
 	return (void *)(uintptr_t)o->va;	/* USE_CPU_MAP: the CPU address is the GPU address */
 }
 

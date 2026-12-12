@@ -1108,4 +1108,247 @@ patch(am, """   unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE 
                     0xffffff00u;   /* step 25: Apple's private bits (QuartzCore 0x10000, 0x4000) */
 """, "step 25: Apple's private bits")
 
+# 26. (boot #37, 2026-12-12) the last argument of the iOS 27 read form is the texture's declared access, as the
+#     mangled helper names in VideoToolbox's VTMTSComputeFunction show: texture2d<T, access::sample> reads pass 0,
+#     texture2d<T, access::read> reads pass 1. Both are read-only, bound as sampler views, and fetch the same texel.
+#     The refusal of 1 left the poster snapshot (VTMTSComputeFunction, MercuryPosterExtension x347) without its
+#     compute pipeline. Written access (2, 3) stays refused: that texture is an image.
+patch(ai, """         if (last != 0)
+            return air_error(c, "intrinsic: air.%s with %u as its last argument (only 0 is "
+                                "understood)", n->part[0], (unsigned)last);
+""", """         if (last > 1)   /* step 26: 0 access::sample, 1 access::read */
+            return air_error(c, "intrinsic: air.%s with %u as its last argument (only 0 and 1, "
+                                "a read-only texture, are understood)", n->part[0], (unsigned)last);
+""", "step 26: 0 access::sample")
+
+# 27. (boot #37, 2026-12-12) a pointer that moves inside ONE buffer from iteration to iteration. RenderBox's
+#     path_distance_vertex (RB::Shader::Path, the "path_distance" pipeline MercuryPosterExtension builds, refused
+#     x4 in boot #37) binary-searches its CubicSegment array: `%71 = phi ptr [%61, entry], [%81, loop]` with
+#     `%81 = select %c, ptr %71, ptr %75` and `%75 = gep %71, %n`. Every operand points into the same device
+#     buffer; only the byte offset is decided at run time. A pointer here is (buffer, byte offset as a NIR value),
+#     so: (a) a select between two places in the same buffer is one pointer whose offset is selected; (b) a pointer
+#     phi whose operands all name the same buffer -- one of them still untranslated (a loop edge), or offsets
+#     that differ -- carries its offset in a 32-bit register, stored at the end of every predecessor like every
+#     other phi (translate_walk's store loop). A store that finds a different buffer is refused there.
+patch(a2n, """   return nir_src_as_uint(nir_src_for_ssa(a->offset)) ==
+          nir_src_as_uint(nir_src_for_ssa(b->offset));
+}
+""", """   return nir_src_as_uint(nir_src_for_ssa(a->offset)) ==
+          nir_src_as_uint(nir_src_for_ssa(b->offset));
+}
+
+/* step 27: the buffers whose pointers are a byte offset that can live in a register */
+static bool
+offset_ptr(const struct air_val *v)
+{
+   return v && v->kind == AIR_VAL_PTR && !v->ptr.null_only && !v->ptr.maybe_null &&
+          (v->ptr.class == AIR_PTR_SSBO || v->ptr.class == AIR_PTR_UBO ||
+           v->ptr.class == AIR_PTR_SHARED || v->ptr.class == AIR_PTR_CONSTANT_DATA);
+}
+
+static bool
+same_buffer(const struct air_ptr *a, const struct air_ptr *b)
+{
+   return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image;
+}
+
+static nir_def *
+ptr_offset32(struct air_ctx *c, const struct air_ptr *p)
+{
+   return p->offset ? nir_u2u32(&c->b, p->offset) : nir_imm_int(&c->b, 0);
+}
+""", "step 27: the buffers whose")
+patch(a2n, """static bool
+resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
+{
+""", """/* step 27 (b): 1 handled, 0 not this case (the plain resolution goes on), -1 refused */
+static int
+carried_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
+{
+   struct air_val *first = NULL;
+   bool missing = false, differ = false;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !reachable[in->targets[k]->index])
+         continue;
+      if (c->blk_done && c->blk_done[in->targets[k]->index]) {
+         unsigned pi = in->targets[k]->index;
+         uintptr_t key = ((uintptr_t)pi << 20 | c->cur_block) + 1;
+         if (!c->blk_live[pi] || (c->dead_edges && _mesa_hash_table_search(c->dead_edges, (void *)key)))
+            continue;
+      }
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      if (!e) {
+         missing = true;
+         continue;
+      }
+      struct air_val *v = e->data;
+      if (!offset_ptr(v))
+         return 0;
+      if (!first)
+         first = v;
+      else if (!same_buffer(&first->ptr, &v->ptr))
+         return 0;
+      else if (!same_ptr(&first->ptr, &v->ptr))
+         differ = true;
+   }
+   if (!first || (!missing && !differ))
+      return 0;
+   nir_builder eb = nir_builder_at(nir_before_impl(c->b.impl));
+   nir_def *reg = nir_decl_reg(&eb, 1, 32, 0);
+   _mesa_hash_table_insert(c->phi_regs, in, reg);
+   struct air_ptr p = first->ptr;
+   p.offset = nir_load_reg(&c->b, reg);
+   air_set(c, &in->base, air_val_ptr(c, p));
+   return 1;
+}
+
+static bool
+resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
+{
+   {   /* step 27 */
+      int carried = carried_pointer_phi(c, in, reachable);
+      if (carried)
+         return carried > 0;
+   }
+""", "step 27 (b): 1 handled")
+patch(a2n, """         if (nir_src_is_const(nir_src_for_ssa(pc))) {   /* step 14 */
+            air_set(c, &in->base, nir_src_as_uint(nir_src_for_ssa(pc)) ? pa : pb);
+            return true;
+         }
+""", """         if (nir_src_is_const(nir_src_for_ssa(pc))) {   /* step 14 */
+            air_set(c, &in->base, nir_src_as_uint(nir_src_for_ssa(pc)) ? pa : pb);
+            return true;
+         }
+         if (offset_ptr(pa) && offset_ptr(pb) && same_buffer(&pa->ptr, &pb->ptr)) {   /* step 27 (a) */
+            struct air_ptr p = pa->ptr;
+            p.offset = nir_bcsel(&c->b, pc, ptr_offset32(c, &pa->ptr), ptr_offset32(c, &pb->ptr));
+            air_set(c, &in->base, air_val_ptr(c, p));
+            return true;
+         }
+""", "step 27 (a)")
+patch(a2n, """            c->b.cursor = *(nir_cursor *)ce->data;
+            nir_def *val = air_get_ssa(c, in->operands[k]);
+            if (!val)
+               return false;
+            nir_store_reg(&c->b, val, re->data);
+""", """            c->b.cursor = *(nir_cursor *)ce->data;
+            nir_def *val;
+            if (in->base.type->kind == AIR_TYPE_POINTER) {   /* step 27 (b): the offset */
+               unsigned pi = in->targets[k]->index;
+               uintptr_t key = ((uintptr_t)pi << 20 | bi) + 1;
+               if (!c->blk_live[pi] || _mesa_hash_table_search(c->dead_edges, (void *)key))
+                  continue;
+               struct hash_entry *pe = _mesa_hash_table_search(c->values, &in->base);
+               struct air_val *ov = air_get(c, in->operands[k]);
+               if (!pe || !ov)
+                  return false;
+               if (!offset_ptr(ov) || !same_buffer(&((struct air_val *)pe->data)->ptr, &ov->ptr))
+                  return air_error(c, "instruction: a phi of pointers whose loop edge brings a "
+                                      "pointer into a different buffer");
+               val = ptr_offset32(c, &ov->ptr);
+            } else {
+               val = air_get_ssa(c, in->operands[k]);
+            }
+            if (!val)
+               return false;
+            nir_store_reg(&c->b, val, re->data);
+""", "step 27 (b): the offset")
+
+# 28. (boot #37, 2026-12-12) the unpack forms VideoToolbox's VTMTSComputeFunction declares besides unorm4x8:
+#     air.unpack.unorm2x16 / snorm2x16 / snorm4x8 (.v2f32/.v2f16/.v4f..), and air.unpack.unorm.rgb10a2 (.v4f32/.v4f16).
+#     Component 0 is the low bits in all of them (Metal's unpack_unorm2x16_to_float and unpack_unorm10a2_to_float,
+#     GLSL's unpackUnorm2x16; RGB10A2 is R in bits 0-9, A in 30-31). NIR has unpack_unorm_2x16 / snorm opcodes
+#     (ir3 lowers them); rgb10a2 is three 10-bit fields / 1023 and a 2-bit one / 3. Half results are narrowed.
+patch(ai, """   } else if (!strcmp(op, "pack") && n->num >= 2 &&
+              (!strcmp(n->part[1], "unorm4x8") || !strcmp(n->part[1], "snorm4x8") ||""",
+"""   } else if (!strcmp(op, "unpack") && n->num >= 2 &&   /* step 28 */
+              (!strcmp(n->part[1], "unorm2x16") || !strcmp(n->part[1], "snorm2x16") ||
+               !strcmp(n->part[1], "snorm4x8") ||
+               (n->num >= 3 && !strcmp(n->part[1], "unorm") && !strcmp(n->part[2], "rgb10a2")))) {
+      const char *k = n->part[1];
+      nir_def *w = nir_u2u32(&c->b, a[0]);
+      if (!strcmp(k, "unorm2x16"))
+         r = nir_unpack_unorm_2x16(&c->b, w);
+      else if (!strcmp(k, "snorm2x16"))
+         r = nir_unpack_snorm_2x16(&c->b, w);
+      else if (!strcmp(k, "snorm4x8"))
+         r = nir_unpack_snorm_4x8(&c->b, w);
+      else {
+         nir_def *ch[4];
+         for (unsigned i = 0; i < 3; i++)
+            ch[i] = nir_fmul_imm(&c->b, nir_u2f32(&c->b, nir_ubitfield_extract_imm(&c->b, w, 10 * i, 10)),
+                                 1.0 / 1023.0);
+         ch[3] = nir_fmul_imm(&c->b, nir_u2f32(&c->b, nir_ushr_imm(&c->b, w, 30)), 1.0 / 3.0);
+         r = nir_vec(&c->b, ch, 4);
+      }
+      if (air_nir_bit_size(c, in->base.type) == 16)
+         r = nir_f2f16(&c->b, r);
+   } else if (!strcmp(op, "pack") && n->num >= 2 &&
+              (!strcmp(n->part[1], "unorm4x8") || !strcmp(n->part[1], "snorm4x8") ||""", "step 28 */")
+
+# 29. (boot #37, 2026-12-12) llvm.bswap (VTMTSComputeFunction, .i32 for its big-endian pixel words; .i16 too):
+#     NIR has no byte-swap opcode, so it is the shifts and masks, per component.
+patch(ai, """   if (!strncmp(name, "llvm.umax.", 10) || !strncmp(name, "llvm.umin.", 10) ||
+""", """   if (!strncmp(name, "llvm.bswap.", 11)) {   /* step 29 */
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      if (!x)
+         return false;
+      nir_def *r;
+      if (x->bit_size == 16) {
+         r = nir_ior(&c->b, nir_ishl_imm(&c->b, x, 8), nir_ushr_imm(&c->b, x, 8));
+      } else if (x->bit_size == 32) {
+         r = nir_ior(&c->b,
+                     nir_ior(&c->b, nir_ishl_imm(&c->b, x, 24), nir_ushr_imm(&c->b, x, 24)),
+                     nir_ior(&c->b, nir_iand_imm(&c->b, nir_ishl_imm(&c->b, x, 8), 0x00ff0000),
+                             nir_iand_imm(&c->b, nir_ushr_imm(&c->b, x, 8), 0x0000ff00)));
+      } else {
+         return air_error(c, "intrinsic: %s on %u bits (16 and 32 are understood)", name,
+                          x->bit_size);
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+   if (!strncmp(name, "llvm.umax.", 10) || !strncmp(name, "llvm.umin.", 10) ||
+""", "step 29 */")
+
+# 30. (boot #37, 2026-12-12) `inttoptr (i64 K to ptr addrspace(N))` as a constant: what LLVM folds a field access
+#     through a null struct pointer into (VTMTSComputeFunction: `load float, ptr addrspace(2) inttoptr (i64 48 ...)`
+#     x67, on the switch cases of its disabled transfer modes, next to `load i32, ptr addrspace(2) null`). It is
+#     null plus K, so it is step 16's null pointer: loads read zero, stores do nothing. A non-constant integer is
+#     still refused.
+patch(a2n, """      if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_BITCAST &&
+          k->base.type->kind == AIR_TYPE_POINTER)
+         return air_get(c, k->operands[0]);
+""", """      if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_BITCAST &&
+          k->base.type->kind == AIR_TYPE_POINTER)
+         return air_get(c, k->operands[0]);
+      {   /* step 30: inttoptr of a constant integer is null plus that many bytes */
+         uint64_t addr;
+         if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_INTTOPTR &&
+             k->base.type->kind == AIR_TYPE_POINTER && air_const_uint(k->operands[0], &addr)) {
+            struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = k->base.type->elem };
+            return air_val_ptr(c, p);
+         }
+      }
+""", "step 30: inttoptr")
+
+# 31. (boot #37, 2026-12-12) air.pack.unorm.rgb10a2 (.v4f32/.v4f16, VTMTSComputeFunction): the inverse of step 28's
+#     unpack, R in bits 0-9 and A in 30-31: each channel clamped to [0, 1], scaled (1023, 1023, 1023, 3) and
+#     rounded to nearest even, as GLSL's packUnorm and Metal's pack_float_to_unorm10a2 round.
+patch(ai, """   } else if (!strcmp(op, "pack") && n->num >= 2 &&
+              (!strcmp(n->part[1], "unorm4x8") || !strcmp(n->part[1], "snorm4x8") ||""",
+"""   } else if (!strcmp(op, "pack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&   /* step 31 */
+              !strcmp(n->part[2], "rgb10a2")) {
+      nir_def *x = a[0];
+      if (x->bit_size != 32)
+         x = nir_f2f32(&c->b, x);
+      r = nir_imm_int(&c->b, 0);
+      for (unsigned i = 0; i < 4 && i < x->num_components; i++) {
+         nir_def *q = nir_f2u32(&c->b, nir_fround_even(&c->b, nir_fmul_imm(&c->b, nir_fsat(&c->b,
+                                 nir_channel(&c->b, x, i)), i < 3 ? 1023.0 : 3.0)));
+         r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, q, 10 * i));
+      }
+   } else if (!strcmp(op, "pack") && n->num >= 2 &&
+              (!strcmp(n->part[1], "unorm4x8") || !strcmp(n->part[1], "snorm4x8") ||""", "step 31 */")
+
 print("air integrated into", mesa)

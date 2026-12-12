@@ -40,6 +40,7 @@ void kgsl_ios_readback(int mode);	/* CPU read-back before submits: 1 its objects
 #define KGSL_IOS_FLUSH_IBS	0	/* dc civac over the IB1 ranges, dsb sy (r23) */
 #define KGSL_IOS_FLUSH_ALL	1	/* also every live object that is not an import (default since r25) */
 #define KGSL_IOS_DELAY		2	/* no dc civac; dsb sy, then a 2 ms spin */
+#define KGSL_IOS_FLUSH_MAPPED	3	/* IB1s, plus every live object this process mapped for the CPU (boot #38) */
 void kgsl_ios_flush(int mode);
 int kgsl_ios_flush_mode(void);
 /*
