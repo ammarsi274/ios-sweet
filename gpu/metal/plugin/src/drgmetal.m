@@ -534,6 +534,10 @@ static struct {
 	int (*ubo_stats)(uint64_t[3]);         /* (optional) constant buffers bound directly or copied: rwa_ubo_stats */
 	struct rwa_texture *(*texture_from_buffer)(struct rwa_buffer *, const struct rwa_texture_shape *, size_t,
 						   size_t, char *, size_t);
+	/* (optional) an IOSurface as a texture in place, and its cache clean when the CPU wrote it (boot #34 plan) */
+	struct rwa_texture *(*texture_from_surface)(struct rwa_device *, const struct rwa_texture_shape *, int,
+						    unsigned, unsigned, char *, size_t);
+	uint64_t (*surface_sync)(int);
 	struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, unsigned, unsigned,
 					    unsigned, unsigned, unsigned, char *, size_t);
 	struct rwa_sampler *(*sampler_create)(struct rwa_device *,
@@ -629,6 +633,8 @@ mesa_available(void)
 	*(void **)&mesa.gpu_cache_stats = dlsym(mesa.handle, "rwa_gpu_cache_stats");
 	*(void **)&mesa.ubo_stats = dlsym(mesa.handle, "rwa_ubo_stats");
 	*(void **)&mesa.texture_from_buffer = dlsym(mesa.handle, "rwa_texture_from_buffer");
+	*(void **)&mesa.texture_from_surface = dlsym(mesa.handle, "rwa_texture_from_surface");
+	*(void **)&mesa.surface_sync = dlsym(mesa.handle, "rwa_surface_sync");
 	*(void **)&mesa.sampler_create = dlsym(mesa.handle, "rwa_sampler_create");
 	*(void **)&mesa.sampler_destroy = dlsym(mesa.handle, "rwa_sampler_destroy");
 	*(void **)&mesa.dispatch = dlsym(mesa.handle, "rwa_dispatch");
@@ -799,6 +805,7 @@ static struct {
 	uint64_t completions, completion_ns, completion_max;
 	uint64_t compiles, compile_ns, compile_max;
 	uint64_t copies, copy_bytes, copy_ns;
+	uint64_t imports, syncs, sync_bytes, sync_ns;   /* in-place IOSurfaces: made; cache cleans when their seed moved */
 	uint64_t slow;                 /* commits over RWM_SLOW_MS */
 	/* where a draw's time goes: the whole of -runDraw (binding this process's own objects
 	 * into the shapes the library takes) and the library's own call inside it (Gallium ->
@@ -1567,6 +1574,10 @@ rw_perf_tick(void)
 	    p.commits ? p.wait_ns / 1e6 / p.commits : 0.0, p.wait_max / 1e6, p.wait_ns / 5e9 * 100,
 	    p.compiles, p.compile_ns / 1e6, p.compile_max / 1e6, p.copies, p.copy_bytes / 1024,
 	    p.copy_ns / 1e6, p.slow, p.completions ? p.completion_ns / 1e6 / p.completions : 0.0, p.completion_max / 1e6);
+	if (p.imports || p.syncs) {
+		m2m_log('I', "PERF", "perf:    in-place surfaces: %llu imported, %llu cache cleans (%llu KB in %.1f ms)\n",
+		    p.imports, p.syncs, p.sync_bytes / 1024, p.sync_ns / 1e6);
+	}
 	if (p.buf_made || p.buf_freed || p.tex_made || p.tex_freed) {
 		char shapes[400];
 		size_t n = 0;
@@ -2892,6 +2903,8 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	void *_iosurface;          /* retained: the surface this texture was made over, if any */
 	NSUInteger _iosurfacePlane;
 	BOOL _copied;              /* a COPY of _iosurface, refreshed when its seed moves */
+	BOOL _imported;            /* _iosurface's own memory (rwa_texture_from_surface): cleaned when its seed moves */
+	uint32_t _importSeed;
 	uint32_t _copySeed;
 	BOOL _copiedOnce;
 	RedwoodMetalTexture *_parent;   /* a view: the texture whose memory it shows (retained) */
@@ -2922,6 +2935,10 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (void)redwoodCopySurface;
 /* a copy whose GPU writes have to go back out to its surface after the command buffer */
 - (BOOL)redwoodIsCopy;
+- (void)redwoodMarkImported;
+- (void)redwoodSyncImport;
+- (BOOL)redwoodIsImport;
+- (void)redwoodCleanAfterGPU;
 - (void)redwoodWriteBackCopy;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
@@ -4501,6 +4518,55 @@ rm_offered(const char *process, char *why, size_t why_size)
 	} else {
 		snprintf(why, sizeof(why), "no IOSurface");
 	}
+	/*
+	 * In place first (boot #34 plan, step 1): a one-plane surface whose rows the GPU can address (64-byte
+	 * multiple) becomes a texture over its own pages through rwa_texture_from_surface -> freedreno's dma-buf
+	 * import -> fd-kgsl GPUOBJ_IMPORT -> kgsl_ios.c -> DrgGPU SURFACE_MAP. A full-screen surface was ~16 ms
+	 * a copy each way before. RWM_SURFACE_COPY=1 keeps every surface on the copy path; a refused import
+	 * falls back to the copy, logged.
+	 *
+	 * Only surfaces the GPU WRITES (a drawable, a render target, a ShaderWrite texture) by default: while a
+	 * surface is imported, XNU makes every mapping of its pages write-combined, the CPU writers' included
+	 * (drg/GPU-DRAW-PLAN.md: the attribute is per physical page), and CoreGraphics drawing into a backing
+	 * store through an uncached mapping would be slow. A surface the GPU only samples stays a copy, refreshed
+	 * when its seed moves (no write-back). RWM_SURFACE_IMPORT_ALL=1 imports those too.
+	 */
+	{
+		static int copy_only = -1, import_all = -1;
+		if (copy_only < 0) {
+			const char *e = getenv("RWM_SURFACE_COPY");
+			copy_only = e != NULL && atoi(e) != 0;
+			e = getenv("RWM_SURFACE_IMPORT_ALL");
+			import_all = e != NULL && atoi(e) != 0;
+		}
+		BOOL gpu_writes = (shape.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
+		static size_t (*npl)(void *);
+		if (npl == NULL) {
+			*(void **)&npl = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+		}
+		if (texture == NULL && took.surface != 0 && !copy_only && (gpu_writes || import_all) &&
+		    took.rowBytes % 64 == 0 && npl != NULL &&
+		    npl(s) <= 1 && mesa.texture_from_surface != NULL) {
+			char why3[256] = { 0 };
+			struct rwa_texture *in_place = mesa.texture_from_surface(_mesa, &shape, (int)took.surface, 0,
+			    took.rowBytes, why3, sizeof(why3));
+			if (in_place != NULL) {
+				RW_ONCE('I', "SURF", "IOSurfaces are imported in place (surface %u, %ux%u, %u bytes a row)\n",
+				    took.surface, took.width, took.height, took.rowBytes);
+				RedwoodMetalTexture *imp = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
+										       texture:in_place
+											 shape:&shape];
+				[imp redwoodSetIOSurface:s plane:p];
+				[imp redwoodMarkImported];
+				pthread_mutex_lock(&rw_stats_lock);
+				rw_perf.imports++;
+				pthread_mutex_unlock(&rw_stats_lock);
+				return imp;
+			}
+			RW_AGAIN('W', "SURF", "surface %u (%ux%u, %u bytes a row) could not be imported in place, "
+			    "served as a copy: %s\n", took.surface, took.width, took.height, took.rowBytes, why3);
+		}
+	}
 	if (texture == NULL && took.surface != 0 && (took.rowBytes % 64 != 0 || force_copy) &&
 	    mesa.texture_create != NULL && mesa.texture_write != NULL) {
 		char why2[256];
@@ -5069,6 +5135,9 @@ rm_offered(const char *process, char *why, size_t why_size)
 	if (_copied) {
 		[self redwoodRefreshCopy];
 	}
+	if (_imported) {
+		[self redwoodSyncImport];
+	}
 	/* a view of a copied surface shows the copy, so the copy is brought up to date first */
 	if (_parent != nil) {
 		(void)[_parent mesaTexture];
@@ -5152,6 +5221,74 @@ rm_offered(const char *process, char *why, size_t why_size)
 }
 
 - (BOOL)redwoodIsCopy { return _copied && _iosurface != NULL; }
+
+/*
+ * A texture over the IOSurface's own pages (no copy in, no write-back). The CPU writers of the surface
+ * (CoreAnimation backing stores, in this process or another) write through cached mappings, so when the
+ * surface's seed has moved since the GPU last read it, its lines are cleaned first (rwa_surface_sync, in
+ * kgsl_ios.c). The import itself cleaned it once, so the seed at import time is the starting point.
+ */
+- (void)redwoodMarkImported
+{
+	static uint32_t (*get_seed)(void *);
+	if (get_seed == NULL) {
+		*(void **)&get_seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+	}
+	_imported = YES;
+	_importSeed = (get_seed != NULL && _iosurface != NULL) ? get_seed(_iosurface) : 0;
+}
+
+- (BOOL)redwoodIsImport { return (_imported && _iosurface != NULL) || (_parent != nil && [_parent redwoodIsImport]); }
+
+/* The GPU wrote this surface's pages (a render target, a blit or a ShaderWrite): after its fence, before
+ * anyone is told the work completed, no CPU cache may keep an older line of them, because the surface's
+ * readers (CoreAnimation, the display) read through cached mappings. */
+- (void)redwoodCleanAfterGPU
+{
+	if (!_imported && _parent != nil) {   /* a view: the surface is its parent's */
+		[_parent redwoodCleanAfterGPU];
+		return;
+	}
+	static uint32_t (*get_id)(void *);
+	if (get_id == NULL) {
+		*(void **)&get_id = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+	}
+	if (_iosurface == NULL || get_id == NULL || mesa.surface_sync == NULL) {
+		return;
+	}
+	uint64_t t = rw_now_ns();
+	uint64_t n = mesa.surface_sync((int)get_id(_iosurface));
+	pthread_mutex_lock(&rw_stats_lock);
+	rw_perf.syncs++;
+	rw_perf.sync_bytes += n;
+	rw_perf.sync_ns += rw_now_ns() - t;
+	pthread_mutex_unlock(&rw_stats_lock);
+}
+
+- (void)redwoodSyncImport
+{
+	static uint32_t (*get_seed)(void *);
+	static uint32_t (*get_id)(void *);
+	if (get_seed == NULL) {
+		*(void **)&get_seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+		*(void **)&get_id = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+	}
+	if (_iosurface == NULL || get_seed == NULL || get_id == NULL || mesa.surface_sync == NULL) {
+		return;
+	}
+	uint32_t seed = get_seed(_iosurface);
+	if (seed == _importSeed) {
+		return;
+	}
+	uint64_t t = rw_now_ns();
+	uint64_t n = mesa.surface_sync((int)get_id(_iosurface));
+	_importSeed = seed;
+	pthread_mutex_lock(&rw_stats_lock);
+	rw_perf.syncs++;
+	rw_perf.sync_bytes += n;
+	rw_perf.sync_ns += rw_now_ns() - t;
+	pthread_mutex_unlock(&rw_stats_lock);
+}
 
 /*
  * The other direction of -redwoodRefreshCopy: what the GPU wrote into the copy, read back into
@@ -6350,8 +6487,9 @@ rw_mps_facts(id commandBuffer, id device)
  * completions come in commit order, as Metal's do): the scheduled handlers now, then the fence,
  * the status, the GPU-wait statistic, and the completed handlers.
  */
-- (void)redwoodAsyncComplete:(void *)fence submitted:(uint64_t)submitted
+- (void)redwoodAsyncComplete:(void *)fence submitted:(uint64_t)submitted gpuWrites:(NSArray *)gpuWrites
 {
+	[gpuWrites retain];
 	dispatch_queue_t fences = [_queue redwoodFenceQueue];
 	NSArray *scheduled = _scheduled, *completed = _completed;
 	qos_class_t committed_qos = qos_class_self();   /* (the slow-completion record says it) */
@@ -6395,6 +6533,10 @@ rw_mps_facts(id commandBuffer, id device)
 		} else {
 			_status = RW_CB_COMPLETED;
 		}
+		for (RedwoodMetalTexture *t in gpuWrites) {   /* before any completed handler reads them */
+			[t redwoodCleanAfterGPU];
+		}
+		[gpuWrites release];
 		/* "GPU wait" is the fence alone: from when this completion's turn came to the fence */
 		signalled = rw_now_ns();
 		pthread_mutex_lock(&rw_stats_lock);
@@ -6685,6 +6827,10 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	 * colour attachments): written back after the GPU is done, so such a buffer is waited for
 	 * here rather than completed on the fence thread (-redwoodWriteBackCopy) */
 	NSMutableArray *writeBacks = nil;
+	NSMutableArray *gpuWrites = nil;   /* in-place surfaces the GPU writes: cleaned after the fence */
+#define RW_NOTE_IMPORT_WRITE(t) do { if ([(t) isKindOfClass:[RedwoodMetalTexture class]] && [(t) redwoodIsImport]) { \
+		if (gpuWrites == nil) gpuWrites = [NSMutableArray array]; \
+		if (![gpuWrites containsObject:(t)]) [gpuWrites addObject:(t)]; } } while (0)
 	for (RedwoodMetalWork *w in _work) {
 		if (w->blit != nil) {
 			/* A blit that writes a copied surface: the multisample resolve into a
@@ -6692,6 +6838,7 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 			 * follow-up), a copy or a mipmap into one. Skipped until now, so the GPU's
 			 * resolved frame never reached the IOSurface CoreAnimation shows. */
 			id t = w->blitTarget;
+			RW_NOTE_IMPORT_WRITE(t);
 			if ([t isKindOfClass:[RedwoodMetalTexture class]] && [t redwoodIsCopy]) {
 				if (writeBacks == nil) writeBacks = [NSMutableArray array];
 				if (![writeBacks containsObject:t]) [writeBacks addObject:t];
@@ -6701,6 +6848,7 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		if (w->render != nil || w->clearOnly) {
 			for (unsigned i = 0; i < w->colorCount && i < 8; i++) {
 				id t = w->color[i];
+				RW_NOTE_IMPORT_WRITE(t);
 				if ([t isKindOfClass:[RedwoodMetalTexture class]] && [t redwoodIsCopy]) {
 					if (writeBacks == nil) writeBacks = [NSMutableArray array];
 					if (![writeBacks containsObject:t]) [writeBacks addObject:t];
@@ -6709,6 +6857,10 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		} else if (w->pipeline != nil) {
 			for (unsigned i = 0; i < w->textureCount && i < RW_MAX_BUFFERS; i++) {
 				id t = w->textures[i];
+				if ([t isKindOfClass:[RedwoodMetalTexture class]] &&
+				    ([(RedwoodMetalTexture *)t usage] & MTLTextureUsageShaderWrite)) {
+					RW_NOTE_IMPORT_WRITE(t);
+				}
 				if ([t isKindOfClass:[RedwoodMetalTexture class]] && [t redwoodIsCopy] &&
 				    ([(RedwoodMetalTexture *)t usage] & MTLTextureUsageShaderWrite)) {
 					if (writeBacks == nil) writeBacks = [NSMutableArray array];
@@ -6871,7 +7023,7 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		_status = RW_CB_SCHEDULED;
 		[self redwoodMaybeSnap];
 		[self redwoodReturnSlot];
-		[self redwoodAsyncComplete:fence submitted:t_end];
+		[self redwoodAsyncComplete:fence submitted:t_end gpuWrites:gpuWrites];
 		return;
 	}
 	/* the draws and clears were queued (rwa_draw.deferred): one flush and one wait for all */
@@ -6890,6 +7042,9 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	if (_status != RW_CB_ERROR) {
 		for (RedwoodMetalTexture *t in writeBacks) {
 			[t redwoodWriteBackCopy];
+		}
+		for (RedwoodMetalTexture *t in gpuWrites) {
+			[t redwoodCleanAfterGPU];
 		}
 		_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 		[self redwoodMaybeSnap];

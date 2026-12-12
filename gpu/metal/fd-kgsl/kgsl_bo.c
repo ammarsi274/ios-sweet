@@ -134,3 +134,28 @@ kgsl_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    fd_bo_init_common(bo, dev);
    return bo;
 }
+
+__thread int kgsl_wrap_made;
+
+/* An object made elsewhere (GPUOBJ_IMPORT): wrapped, and freed through bo_close_handle like any other. */
+struct fd_bo *
+kgsl_bo_wrap(struct fd_device *dev, uint32_t id)
+{
+   struct kgsl_gpuobj_info info = { .id = id };
+   if (fdk_ioctl(dev->fd, IOCTL_KGSL_GPUOBJ_INFO, &info)) {
+      ERROR_MSG("GPUOBJ_INFO of object %u failed: %s", id, strerror(errno));
+      return NULL;
+   }
+   struct kgsl_bo *kb = calloc(1, sizeof(*kb));
+   if (!kb)
+      return NULL;
+   kb->gpuaddr = info.gpuaddr;
+   kb->mmapsize = info.va_len ? info.va_len : info.size;
+   struct fd_bo *bo = &kb->base;
+   bo->size = (uint32_t)info.size;
+   bo->handle = id;
+   bo->funcs = &funcs;
+   fd_bo_init_common(bo, dev);
+   kgsl_wrap_made = 1;
+   return bo;
+}

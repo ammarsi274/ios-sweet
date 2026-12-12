@@ -96,5 +96,11 @@ FD_DEFINE_CAST(fd_bo, kgsl_bo);
 
 struct fd_bo *kgsl_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags);
 void kgsl_bo_close_handle(struct fd_bo *bo);
+/* an existing KGSL object (an import) as a bo: GPUOBJ_INFO for its size and address; sets kgsl_wrap_made */
+struct fd_bo *kgsl_bo_wrap(struct fd_device *dev, uint32_t id);
+extern __thread int kgsl_wrap_made;
+#ifdef __APPLE__
+int kgsl_ios_surface_fd(uint32_t surface);	/* gpu/drgles/kgsl_ios.c */
+#endif
 
 #endif /* KGSL_PRIV_H_ */

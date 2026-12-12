@@ -229,4 +229,720 @@ patch(am,
       "                                    PIPE_TEX_FILTER_LINEAR);\n"
       "   if (!made) {\n",
       "freedreno has no generate_mipmap: gallium's blit-based fallback")
+# 10. Null textures, for QuartzCore's compositing shader (boot #34 plan step 2: iOS 27 QuartzCore.framework
+#     default.metallib, 249 functions, logs/b35/qc-report.txt). fixed_frag_* picks `air.get_null_texture_2d()`
+#     for an attachment its function constant says is absent (fc_has_attachment_N == 0) and the bound texture
+#     otherwise, merged by a phi; the translator had no name for the call and no phi of two different
+#     textures. A null texture is now a texture pointer marked null_only; a phi of it with one real texture is
+#     that texture marked maybe_null; step 19 normally decides such a phi from the function constant, and one
+#     it cannot decide is refused (a run-time choice of texture). Through a null_only texture: reads and queries are zero, writes do nothing, is_null is
+#     true. A phi of a null texture and anything that is not one texture is still refused.
+pr = os.path.join(air, "air_private.h")
+patch(pr, "   const struct air_type *pointee;   /* for sizes, and for loads without a type */\n",
+      "   const struct air_type *pointee;   /* for sizes, and for loads without a type */\n"
+      "   bool null_only;    /* air.get_null_texture_* (step 10), or air.get_read_sampler (step 11) */\n"
+      "   bool maybe_null;   /* a texture or the null texture, told apart by the bound-slot word */\n",
+      "bool null_only;")
+patch(a2n, """      if (!first)
+         first = v;
+      else if (!same_ptr(&first->ptr, &v->ptr))
+         return air_error(c, "instruction: a phi between pointers that name different "
+                             "places, which would have to be chosen at run time");
+   }
+   if (!first)
+      return air_error(c, "instruction: a phi of pointers with no reachable operand");
+   air_set(c, &in->base, first);
+   return true;
+""", """      if (v->ptr.class == AIR_PTR_TEXTURE && v->ptr.null_only) {   /* step 10 */
+         null_side = v;
+         continue;
+      }
+      if (!first)
+         first = v;
+      else if (!same_ptr(&first->ptr, &v->ptr))
+         return air_error(c, "instruction: a phi between pointers that name different "
+                             "places, which would have to be chosen at run time");
+   }
+   if (!first && null_side) {
+      air_set(c, &in->base, null_side);
+      return true;
+   }
+   if (!first)
+      return air_error(c, "instruction: a phi of pointers with no reachable operand");
+   if (null_side) {
+      if (first->ptr.class != AIR_PTR_TEXTURE || first->ptr.null_only)
+         return air_error(c, "instruction: a phi between the null texture and something that "
+                             "is not a texture");
+      struct air_ptr p = first->ptr;
+      p.maybe_null = true;
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
+   air_set(c, &in->base, first);
+   return true;
+""", "null_side = v;")
+patch(a2n, "   struct air_val *first = NULL;\n   for (unsigned k = 0; k < in->num_operands; k++) {\n      if (!in->targets[k] || !reachable[in->targets[k]->index])\n",
+      "   struct air_val *first = NULL, *null_side = NULL;\n   for (unsigned k = 0; k < in->num_operands; k++) {\n      if (!in->targets[k] || !reachable[in->targets[k]->index])\n",
+      "*first = NULL, *null_side = NULL;")
+# the calls
+patch(ai, "   if (!strcmp(n.part[0], \"is_function_constant_defined\"))\n",
+      """   /* step 10/11: the null texture, and the sampler iOS 27's read_texture form takes (a fetch has no
+    * sampler state, so it is marked and refused anywhere a sampler would be used) */
+   if (!strncmp(n.part[0], "get_null_texture_", 17) || !strncmp(n.part[0], "get_null_depth_", 15)) {
+      struct air_ptr p = { .class = AIR_PTR_TEXTURE, .null_only = true };
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
+   if (!strcmp(n.part[0], "get_read_sampler")) {
+      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .null_only = true };
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
+   if (!strcmp(n.part[0], "is_function_constant_defined"))
+""", "get_null_texture_")
+# texture_op: null_only answers, maybe_null gate
+patch(ai, """   if (!strcmp(t.op, "is_null"))
+      return null_texture_query(c, in, n, &tex);
+""", """   if (!strcmp(t.op, "is_null")) {
+      if (tex.null_only) {   /* step 10 */
+         unsigned bits = air_nir_bit_size(c, in->base.type);
+         air_set(c, &in->base, air_val_ssa(c, bits == 1 ? nir_imm_true(&c->b)
+                                                         : nir_imm_intN_t(&c->b, 1, bits)));
+         return true;
+      }
+      return null_texture_query(c, in, n, &tex);
+   }
+   if (tex.null_only) {   /* step 10: zero, or nothing for a write */
+      if (!strcmp(t.op, "write"))
+         return true;
+      const struct air_type *vt = in->base.type;
+      if (vt->kind == AIR_TYPE_STRUCT && vt->num_members)
+         vt = vt->members[0];
+      set_tex_result(c, in, nir_imm_zero(&c->b, air_nir_components(vt), air_nir_bit_size(c, vt)));
+      return true;
+   }
+   nir_if *null_gate = NULL;
+   if (tex.maybe_null)   /* step 10: a phi step 19 could not decide (no structured `if` here: the CFG is gotos) */
+      return air_error(c, "intrinsic: air.%s through a texture that is the null texture on one path and "
+                          "a bound one on another, chosen at run time", n->part[0]);
+""", "nir_if *null_gate = NULL;")
+patch(ai, """static bool
+null_texture_query(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+                   const struct air_ptr *tex)
+{""", """static bool
+null_texture_query(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+                   const struct air_ptr *tex);
+
+/* step 10: close the `if` a maybe-null texture's operation runs in; zero on the unbound side */
+static nir_def *
+null_gate_end(struct air_ctx *c, nir_if *gate, nir_def *res)
+{
+   if (!gate)
+      return res;
+   nir_pop_if(&c->b, gate);
+   return nir_if_phi(&c->b, res, nir_imm_zero(&c->b, res->num_components, res->bit_size));
+}
+
+static bool
+null_texture_query(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+                   const struct air_ptr *tex)
+{""", "null_gate_end(struct air_ctx")
+patch(ai, "      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, res, dest_bits)));\n      return true;\n",
+      "      air_set(c, &in->base, air_val_ssa(c, null_gate_end(c, null_gate, nir_u2uN(&c->b, res, dest_bits))));\n      return true;\n",
+      "null_gate_end(c, null_gate, nir_u2uN")
+patch(ai, "                      .src_type = dest_type);\n      return true;\n",
+      "                      .src_type = dest_type);\n      if (null_gate)\n         nir_pop_if(&c->b, null_gate);\n      return true;\n",
+      "         nir_pop_if(&c->b, null_gate);\n      return true;")
+patch(ai, "      set_tex_result(c, in, res);\n      return true;\n   }\n",
+      "      set_tex_result(c, in, null_gate_end(c, null_gate, res));\n      return true;\n   }\n",
+      "      set_tex_result(c, in, null_gate_end(c, null_gate, res));\n      return true;\n   }\n")
+patch(ai, "   set_tex_result(c, in, res);\n   return true;\n}\n",
+      "   set_tex_result(c, in, null_gate_end(c, null_gate, res));\n   return true;\n}\n",
+      "   set_tex_result(c, in, null_gate_end(c, null_gate, res));\n   return true;\n}\n")
+
+# 11. iOS 27's read form: air.read_texture_2d(tex, sampler, coord, offset, lod, 0) -- QuartzCore's fixed_frag and
+#     read_surf_frag (sampler from air.get_read_sampler). The sampler is skipped (a fetch has no sampler state),
+#     the offset must be zero and the last argument a constant zero; both are refused otherwise, not dropped.
+patch(ai, """      if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
+         return false;
+      arg++;
+   }
+""", """      if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
+         return false;
+      if (samp.null_only)
+         return air_error(c, "intrinsic: air.%s through air.get_read_sampler's sampler, which "
+                             "has no sampler state", n->part[0]);
+      arg++;
+   }
+   bool read_sampler = false;   /* step 11 */
+   if (!strcmp(t.op, "read") && arg < in->num_operands) {
+      struct air_val *sv = air_get(c, in->operands[arg]);
+      if (sv && sv->kind == AIR_VAL_PTR && sv->ptr.class == AIR_PTR_SAMPLER) {
+         read_sampler = true;
+         arg++;
+      }
+   }
+""", "bool read_sampler = false;")
+patch(ai, """   /* sample, gather, read: a texture instruction, or an image load */
+   nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
+   if (!coord)
+      return false;
+""", """   /* sample, gather, read: a texture instruction, or an image load */
+   nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
+   if (!coord)
+      return false;
+   if (read_sampler) {   /* step 11: the offset */
+      nir_def *off = air_get_ssa(c, in->operands[arg++]);
+      if (!off)
+         return false;
+      if (!all_zero(off))
+         return air_error(c, "intrinsic: air.%s with a non-zero offset in the sampler form",
+                          n->part[0]);
+      if (tex.is_image)
+         return air_error(c, "intrinsic: air.%s in the sampler form on a written texture",
+                          n->part[0]);
+   }
+""", "step 11: the offset")
+patch(ai, "      op = t.is_ms ? nir_texop_txf_ms : nir_texop_txf;\n",
+      """      op = t.is_ms ? nir_texop_txf_ms : nir_texop_txf;
+      if (read_sampler) {   /* step 11: the last argument */
+         uint64_t last;
+         if (!tex_flag(c, in, arg, &last))
+            return false;
+         if (last != 0)
+            return air_error(c, "intrinsic: air.%s with %u as its last argument (only 0 is "
+                                "understood)", n->part[0], (unsigned)last);
+         arg++;
+      }
+""", "step 11: the last argument")
+
+# 12. llvm.umax/umin/smax/smin (QuartzCore's stroke_arc_instanced_vert_*): integer max/min, as named.
+patch(ai, "   if (!strncmp(name, \"llvm.fabs.\", 10)) {\n",
+      """   if (!strncmp(name, "llvm.umax.", 10) || !strncmp(name, "llvm.umin.", 10) ||
+       !strncmp(name, "llvm.smax.", 10) || !strncmp(name, "llvm.smin.", 10)) {   /* step 12 */
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      if (!a || !b)
+         return false;
+      bool s = name[5] == 's', mx = name[7] == 'a';
+      nir_def *r = mx ? (s ? nir_imax(&c->b, a, b) : nir_umax(&c->b, a, b))
+                      : (s ? nir_imin(&c->b, a, b) : nir_umin(&c->b, a, b));
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+   if (!strncmp(name, "llvm.fabs.", 10)) {
+""", "step 12 */")
+
+# 13. insertvalue through a nested member that is still undef (QuartzCore's fixed_frag_* and
+#     path_stroke_curve_vert_*: `insertvalue %struct.StrokeCurveVertexOutput poison, i8 %x, 5, 0`). A poison
+#     aggregate's members stay NONE until written, so the second index had no aggregate to go into; the
+#     member is now made, empty, from its declared type, exactly as the outer level is.
+patch(a2n, """      struct air_val *copy = clone_val(c, agg);
+      struct air_val **slot = agg_slot(c, copy, in->indices, in->num_indices);
+""", """      struct air_val *copy = clone_val(c, agg);
+      {   /* step 13 */
+         struct air_val *cur = copy;
+         const struct air_type *ty = in->operands[0]->type;
+         for (unsigned i = 0; i + 1 < in->num_indices && cur && cur->kind == AIR_VAL_AGG && ty; i++) {
+            unsigned k = in->indices[i];
+            if (k >= cur->num_elems)
+               break;
+            const struct air_type *et = ty->kind == AIR_TYPE_STRUCT
+                                           ? (k < ty->num_members ? ty->members[k] : NULL)
+                                           : ty->kind == AIR_TYPE_ARRAY ? ty->elem : NULL;
+            if (!cur->elems[k] && et && (et->kind == AIR_TYPE_STRUCT || et->kind == AIR_TYPE_ARRAY))
+               cur->elems[k] = air_val_agg(c, et->kind == AIR_TYPE_STRUCT ? et->num_members : et->count);
+            cur = cur->elems[k];
+            ty = et;
+         }
+      }
+      struct air_val **slot = agg_slot(c, copy, in->indices, in->num_indices);
+""", "/* step 13 */")
+
+# 14. A select between POINTERS whose condition is a constant is decided while translating. QuartzCore's
+#     fixed_frag_* chooses every optional resource on a function constant (`select (fc_has_gamma_luts == 0),
+#     ptr null, ptr %18`, has_config, fc_has_lod_bias, fc_has_ycbcr_matrix, ...); the constants are values by
+#     the time a pipeline is built, so the choice is known, and keeping it as a run-time select stopped the
+#     shader where the pointer is passed to a helper ("a call passing a pointer chosen at run time").
+patch(a2n, """         nir_def *pc = air_get_ssa(c, in->operands[0]);
+         if (!pc)
+            return false;
+         if (pc->num_components != 1)
+            return air_error(c, "instruction: a vector select between pointers");
+""", """         nir_def *pc = air_get_ssa(c, in->operands[0]);
+         if (!pc)
+            return false;
+         if (pc->num_components != 1)
+            return air_error(c, "instruction: a vector select between pointers");
+         if (nir_src_is_const(nir_src_for_ssa(pc))) {   /* step 14 */
+            air_set(c, &in->base, nir_src_as_uint(nir_src_for_ssa(pc)) ? pa : pb);
+            return true;
+         }
+""", "/* step 14 */")
+
+#     (14b) ...which needs the comparison on the constant to be a constant: the builder folds every ALU whose
+#     sources are all constants (nir_try_constant_fold_alu, what nir_opt_constant_folding does afterwards
+#     anyway), in the entry point and in every helper translated for it.
+patch(a2n, "   c.b = nir_builder_at(nir_before_impl(nir_function_impl_create(main)));\n",
+      "   c.b = nir_builder_at(nir_before_impl(nir_function_impl_create(main)));\n   c.b.constant_fold_alu = true;   /* step 14b */\n",
+      "c.b.constant_fold_alu = true;   /* step 14b */")
+patch(a2n, "   c->b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));\n",
+      "   c->b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));\n   c->b.constant_fold_alu = true;   /* step 14b */\n",
+      "c->b.constant_fold_alu = true;   /* step 14b */")
+
+# 15. Program-scope flags the static initializer fills from function constants, forwarded as constants.
+#     QuartzCore's fixed_frag_* (ogl_metal_uber.metal) keeps ~60 of them as `internal addrspace(2)` globals
+#     (`store i8 <fc_has_image_0A>, @_ZL15fc_has_image_0A` in _GLOBAL__sub_I_ogl_metal_uber.metal) and chooses
+#     its samplers and textures on them; read back through scratch they are run-time values, so step 14 never
+#     saw a constant. Sound because: the global is in the constant address space (the shader body cannot
+#     write it), the store is in the initializer's ENTRY block (it always runs, before the body), the value is
+#     a translation-time constant, and a second store anywhere cancels it. Loads in the body then get that
+#     value; anything else loads from memory as before.
+patch(pr, "   const struct air_function *fn;\n",
+      "   const struct air_function *fn;\n"
+      "   struct hash_table *known_globals;   /* step 15: air_global -> struct air_known_global */\n"
+      "   bool static_init_inline;           /* step 15: translating a one-block initializer in place */\n",
+      "known_globals;   /* step 15")
+patch(a2n, "static struct air_val *\nair_constant_val(struct air_ctx *c, const struct air_constant *k)\n",
+      """/* step 15 */
+struct air_known_global {
+   bool dead;
+   unsigned nc, bits;
+   nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+};
+
+static bool
+in_static_init_entry(struct air_ctx *c, const struct air_inst *in)
+{
+   if (c->static_init_inline)
+      return true;
+   if (!c->fn || !c->fn->section || strcmp(c->fn->section, "air.static_init") || !c->fn->num_blocks)
+      return false;
+   const struct air_block *b0 = &c->fn->blocks[0];
+   for (unsigned i = 0; i < b0->num_insts; i++)
+      if (b0->insts[i] == in)
+         return true;
+   return false;
+}
+
+static void
+note_global_store(struct air_ctx *c, const struct air_inst *in, nir_def *v)
+{
+   const struct air_value *pv = in->operands[1];
+   if (pv->kind != AIR_VALUE_GLOBAL || ((const struct air_global *)pv)->addrspace != 2)
+      return;
+   if (!c->known_globals)
+      c->known_globals = _mesa_pointer_hash_table_create(c->mem_ctx);
+   struct hash_entry *e = _mesa_hash_table_search(c->known_globals, pv);
+   if (e) {
+      ((struct air_known_global *)e->data)->dead = true;
+      return;
+   }
+   struct air_known_global *k = rzalloc(c->mem_ctx, struct air_known_global);
+   nir_load_const_instr *lc = nir_def_as_load_const_or_null(v);
+   if (!in_static_init_entry(c, in) || !lc || v->num_components > NIR_MAX_VEC_COMPONENTS) {
+      k->dead = true;
+   } else {
+      k->nc = v->num_components;
+      k->bits = v->bit_size;
+      memcpy(k->v, lc->value, sizeof(k->v[0]) * k->nc);
+   }
+   _mesa_hash_table_insert(c->known_globals, pv, k);
+}
+
+static nir_def *
+known_global_load(struct air_ctx *c, const struct air_inst *in)
+{
+   const struct air_value *pv = in->operands[0];
+   if (!c->known_globals || pv->kind != AIR_VALUE_GLOBAL)
+      return NULL;
+   if (c->fn && c->fn->section && !strcmp(c->fn->section, "air.static_init"))
+      return NULL;
+   struct hash_entry *e = _mesa_hash_table_search(c->known_globals, pv);
+   if (!e)
+      return NULL;
+   const struct air_known_global *k = e->data;
+   if (k->dead || k->nc != air_nir_components(in->base.type) || k->bits != air_nir_bit_size(c, in->base.type))
+      return NULL;
+   return nir_build_imm(&c->b, k->nc, k->bits, k->v);
+}
+
+static struct air_val *
+air_constant_val(struct air_ctx *c, const struct air_constant *k)
+""", "struct air_known_global {")
+patch(a2n, """      nir_def *v = air_get_ssa(c, in->operands[0]);
+      if (!v)
+         return false;
+      if (p->kind != AIR_VAL_PTR)
+         return air_error(c, "instruction: a store to something that is not a pointer");
+      return air_store_ptr(c, p->ptr, v, in->align);
+""", """      nir_def *v = air_get_ssa(c, in->operands[0]);
+      if (!v)
+         return false;
+      if (p->kind != AIR_VAL_PTR)
+         return air_error(c, "instruction: a store to something that is not a pointer");
+      note_global_store(c, in, v);   /* step 15 */
+      return air_store_ptr(c, p->ptr, v, in->align);
+""", "note_global_store(c, in, v);   /* step 15 */")
+patch(a2n, """      if (p->kind != AIR_VAL_PTR)
+         return air_error(c, "instruction: a load from something that is not a pointer");
+""", """      if (p->kind != AIR_VAL_PTR)
+         return air_error(c, "instruction: a load from something that is not a pointer");
+      {   /* step 15 */
+         nir_def *known = known_global_load(c, in);
+         if (known) {
+            air_set(c, &in->base, air_val_ssa(c, known));
+            return true;
+         }
+      }
+""", "nir_def *known = known_global_load(c, in);")
+patch(a2n, """      /* its instructions, in place, without its ret */
+      const struct air_block *blk = &f->blocks[0];
+      for (unsigned k = 0; k < blk->num_insts; k++) {
+         const struct air_inst *in = blk->insts[k];
+         if (in->op == AIR_OP_RET)
+            continue;
+         if (!translate_instruction(c, in))
+            return;
+      }
+""", """      /* its instructions, in place, without its ret */
+      const struct air_block *blk = &f->blocks[0];
+      c->static_init_inline = true;   /* step 15 */
+      for (unsigned k = 0; k < blk->num_insts; k++) {
+         const struct air_inst *in = blk->insts[k];
+         if (in->op == AIR_OP_RET)
+            continue;
+         if (!translate_instruction(c, in)) {
+            c->static_init_inline = false;
+            return;
+         }
+      }
+      c->static_init_inline = false;
+""", "c->static_init_inline = true;   /* step 15 */")
+
+# 16. A load through the null pointer reads zero; a store through it does nothing. With step 14 a pointer a
+#     function constant switches off is null (`select (fc_has_asg_77_weights == 0), ptr null, %19`), and the
+#     code that would use it is still translated because branches on constants are not folded: fixed_frag_*'s
+#     asg77_sample loads the weights unconditionally and is called on a path the same constants rule out.
+#     Reaching such a load at run time is undefined behaviour in the source program, so any value is
+#     correct; zero is the one that cannot fault.
+patch(a2n, """   default:
+      return air_error(c, "instruction: a load through a %s pointer",
+                       ptr.class == AIR_PTR_NONE ? "null" : "texture or sampler"), NULL;
+""", """   case AIR_PTR_NONE:   /* step 16 */
+      res = nir_imm_zero(&c->b, comps, bits);
+      break;
+   default:
+      return air_error(c, "instruction: a load through a %s pointer",
+                       ptr.class == AIR_PTR_NONE ? "null" : "texture or sampler"), NULL;
+""", "case AIR_PTR_NONE:   /* step 16 */\n      res =")
+patch(a2n, """   default:
+      return air_error(c, "instruction: a store through a %s pointer",
+""", """   case AIR_PTR_NONE:   /* step 16 */
+      return true;
+   default:
+      return air_error(c, "instruction: a store through a %s pointer",
+""", "case AIR_PTR_NONE:   /* step 16 */\n      return true;")
+
+# 17. Metal's max3/min3/median3 (QuartzCore's fixed_frag_*: air.fmax3.f16, air.fast_fmax3.f32), as two
+#     max/min, and the median as max(min(a,b), min(max(a,b), c)).
+patch(ai, """   } else if (!strcmp(op, "fast_fmin") || !strcmp(op, "fmin") || !strcmp(op, "min")) {
+""", """   } else if (argc == 3 && (!strcmp(op, "fast_fmax3") || !strcmp(op, "fmax3") || !strcmp(op, "max3") ||
+                            !strcmp(op, "fast_fmin3") || !strcmp(op, "fmin3") || !strcmp(op, "min3") ||
+                            !strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") ||
+                            !strcmp(op, "median3"))) {   /* step 17 */
+#define AIR_MX(x, y) (is_float ? nir_fmax(&c->b, x, y) : is_signed ? nir_imax(&c->b, x, y) : nir_umax(&c->b, x, y))
+#define AIR_MN(x, y) (is_float ? nir_fmin(&c->b, x, y) : is_signed ? nir_imin(&c->b, x, y) : nir_umin(&c->b, x, y))
+      if (strstr(op, "max3"))
+         r = AIR_MX(AIR_MX(a[0], a[1]), a[2]);
+      else if (strstr(op, "min3"))
+         r = AIR_MN(AIR_MN(a[0], a[1]), a[2]);
+      else
+         r = AIR_MX(AIR_MN(a[0], a[1]), AIR_MN(AIR_MX(a[0], a[1]), a[2]));
+#undef AIR_MX
+#undef AIR_MN
+   } else if (!strcmp(op, "fast_fmin") || !strcmp(op, "fmin") || !strcmp(op, "min")) {
+""", "/* step 17 */")
+
+# 18. Structs and arrays passed BY VALUE to a function of the module (QuartzCore's fixed_frag_*: `[2 x
+#     FragmentShaderConfig::Image]`, `[3 x i8]` to set_lum_clip_on_format; variable_blur_downsample_frag_*:
+#     `[8 x i8] undef`). A NIR parameter is one scalar or vector, so the aggregate is passed as one parameter
+#     per number in it, depth first, and the callee rebuilds the tree from them. A pointer inside takes no
+#     parameter and is null in the callee (an aggregate that actually holds a pointer is specialised before
+#     this, as before); a field the caller left undef is passed as undef.
+patch(a2n, "static nir_function *\ntranslate_callee(struct air_ctx *c, const struct air_function *f,\n                 struct air_val **argv, bool *is_param, bool *offset_param)\n{\n",
+"""/* step 18 */
+static bool
+type_is_agg(const struct air_type *t)
+{
+   return t && (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY);
+}
+
+static const struct air_type *
+agg_member(const struct air_type *t, unsigned i)
+{
+   return t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+}
+
+static unsigned
+agg_count(const struct air_type *t)
+{
+   return t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
+}
+
+static unsigned
+agg_leaves(const struct air_type *t)
+{
+   if (!type_is_agg(t))
+      return t && t->kind != AIR_TYPE_POINTER ? 1 : 0;
+   unsigned n = 0;
+   for (unsigned i = 0; i < agg_count(t); i++)
+      n += agg_leaves(agg_member(t, i));
+   return n;
+}
+
+static void
+agg_make_params(struct air_ctx *c, const struct air_type *t, nir_parameter *params, unsigned *idx)
+{
+   if (!type_is_agg(t)) {
+      if (t->kind != AIR_TYPE_POINTER)
+         params[(*idx)++] = (nir_parameter){
+            .num_components = (uint8_t)air_nir_components(t),
+            .bit_size = (uint8_t)air_nir_bit_size(c, t),
+         };
+      return;
+   }
+   for (unsigned i = 0; i < agg_count(t); i++)
+      agg_make_params(c, agg_member(t, i), params, idx);
+}
+
+static struct air_val *
+agg_from_params(struct air_ctx *c, const struct air_type *t, unsigned *pidx)
+{
+   if (!type_is_agg(t)) {
+      if (t->kind == AIR_TYPE_POINTER) {
+         struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = t->elem };
+         return air_val_ptr(c, p);
+      }
+      return air_val_ssa(c, nir_load_param(&c->b, (*pidx)++));
+   }
+   struct air_val *v = air_val_agg(c, agg_count(t));
+   for (unsigned i = 0; i < agg_count(t); i++)
+      v->elems[i] = agg_from_params(c, agg_member(t, i), pidx);
+   return v;
+}
+
+static bool
+agg_to_srcs(struct air_ctx *c, const struct air_val *v, const struct air_type *t,
+            nir_call_instr *call, unsigned *idx)
+{
+   if (!type_is_agg(t)) {
+      if (t->kind == AIR_TYPE_POINTER)
+         return true;
+      unsigned nc = air_nir_components(t), bits = air_nir_bit_size(c, t);
+      nir_def *d = v && v->kind == AIR_VAL_SSA ? v->def : NULL;
+      if (v && !d && v->kind != AIR_VAL_NONE)
+         return air_error(c, "intrinsic: a field of an aggregate argument that is not a number");
+      if (d && (d->num_components != nc || d->bit_size != bits))
+         return air_error(c, "intrinsic: a field of an aggregate argument of the wrong shape");
+      call->params[(*idx)++] = nir_src_for_ssa(d ? d : nir_undef(&c->b, nc, bits));
+      return true;
+   }
+   /* an array of numbers may be one vector here (a data constant) */
+   if (v && v->kind == AIR_VAL_SSA && t->kind == AIR_TYPE_ARRAY && !type_is_agg(t->elem) &&
+       t->elem->kind != AIR_TYPE_POINTER && air_nir_components(t->elem) == 1 &&
+       v->def->num_components == t->count) {
+      for (unsigned i = 0; i < t->count; i++)
+         call->params[(*idx)++] = nir_src_for_ssa(nir_channel(&c->b, v->def, i));
+      return true;
+   }
+   if (v && v->kind != AIR_VAL_AGG && v->kind != AIR_VAL_NONE)
+      return air_error(c, "intrinsic: an aggregate argument that is not an aggregate here");
+   for (unsigned i = 0; i < agg_count(t); i++) {
+      const struct air_val *e = v && v->kind == AIR_VAL_AGG && i < v->num_elems ? v->elems[i] : NULL;
+      if (!agg_to_srcs(c, e, agg_member(t, i), call, idx))
+         return false;
+   }
+   return true;
+}
+
+static nir_function *
+translate_callee(struct air_ctx *c, const struct air_function *f,
+                 struct air_val **argv, bool *is_param, bool *offset_param)
+{
+""", "agg_from_params(struct air_ctx")
+patch(a2n, """   unsigned nparams = f->num_args + nret;
+   nir_function *fn = nir_function_create""", """   unsigned nparams = f->num_args + nret;
+   for (unsigned i = 0; i < f->num_args; i++)   /* step 18 */
+      if (is_param[i] && !offset_param[i] && type_is_agg(f->args[i].type))
+         nparams += agg_leaves(f->args[i].type);
+   nir_function *fn = nir_function_create""", "/* step 18 */\n      if (is_param[i] && !offset_param[i] && type_is_agg")
+patch(a2n, """      if (!is_param[i])
+         continue;
+      const struct air_type *at = f->args[i].type;
+      fn->params[idx++] = (nir_parameter){""", """      if (!is_param[i])
+         continue;
+      const struct air_type *at = f->args[i].type;
+      if (type_is_agg(at)) {   /* step 18 */
+         agg_make_params(c, at, fn->params, &idx);
+         continue;
+      }
+      fn->params[idx++] = (nir_parameter){""", "agg_make_params(c, at, fn->params, &idx);")
+patch(a2n, """      air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
+""", """      if (type_is_agg(f->args[i].type)) {   /* step 18 */
+         air_set(c, &f->args[i], agg_from_params(c, f->args[i].type, &pidx));
+         continue;
+      }
+      air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
+""", "agg_from_params(c, f->args[i].type, &pidx)")
+patch(a2n, """      if (!is_param[i])
+         continue;
+      nir_def *a = air_get_ssa(c, in->operands[i + 1]);
+""", """      if (!is_param[i])
+         continue;
+      if (type_is_agg(f->args[i].type)) {   /* step 18 */
+         if (!agg_to_srcs(c, argv[i], f->args[i].type, call, &idx))
+            return false;
+         continue;
+      }
+      nir_def *a = air_get_ssa(c, in->operands[i + 1]);
+""", "agg_to_srcs(c, argv[i], f->args[i].type, call, &idx)")
+
+# 19. Edges a function constant rules out are dead while translating. The CFG walk records, for every block it
+#     has finished, which of its out-edges can be taken: a conditional branch whose condition is a constant (a
+#     function constant, folded by step 14b) takes one edge; anything else all of them; a block no live edge
+#     reaches has none. A pointer phi then ignores an operand that comes in over a dead edge. QuartzCore's
+#     fixed_frag_* picks each attachment as `phi [get_null_texture_2d, %no], [%tex, %yes]` under
+#     fc_has_attachment_N; with the constants given that is one texture. Only phi resolution uses this; the
+#     blocks are all still translated, and a back edge (a predecessor not yet walked) is treated as before.
+patch(pr, "   struct hash_table *phi_regs;\n",
+      "   struct hash_table *phi_regs;\n"
+      "   /* step 19: per block of the function being walked: finished, live, and which out-edges are live */\n"
+      "   bool *blk_done, *blk_live;\n"
+      "   struct hash_table *dead_edges;   /* (pred block index << 32 | succ index) + 1 -> dead */\n",
+      "bool *blk_done, *blk_live;")
+patch(a2n, """   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !reachable[in->targets[k]->index])
+         continue;
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      if (!e)
+         return air_error(c, "instruction: a phi of pointers whose operand comes in over "
+""", """   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !reachable[in->targets[k]->index])
+         continue;
+      if (c->blk_done && c->blk_done[in->targets[k]->index]) {   /* step 19 */
+         unsigned pi = in->targets[k]->index;
+         uintptr_t key = ((uintptr_t)pi << 20 | c->cur_block) + 1;
+         if (!c->blk_live[pi] || (c->dead_edges && _mesa_hash_table_search(c->dead_edges, (void *)key)))
+            continue;
+      }
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      if (!e)
+         return air_error(c, "instruction: a phi of pointers whose operand comes in over "
+""", "/* step 19 */\n         unsigned pi")
+patch(pr, "   bool *blk_done, *blk_live;\n", "   bool *blk_done, *blk_live;\n   unsigned cur_block;\n", "   unsigned cur_block;\n")
+patch(a2n, """   for (unsigned oi = 0; oi < num_order; oi++)
+      reachable[order[oi]] = true;
+
+   for (unsigned oi = 0; oi < num_order; oi++) {
+      unsigned bi = order[oi];
+      const struct air_block *blk = &f->blocks[bi];
+      nir_block *nb = nir_block_of(c, blk);
+      c->b.cursor = nir_after_block(nb);
+""", """   for (unsigned oi = 0; oi < num_order; oi++)
+      reachable[order[oi]] = true;
+
+   /* step 19: saved, because a call translates its callee's body in the middle of this walk */
+   bool *saved_done = c->blk_done, *saved_live = c->blk_live;
+   struct hash_table *saved_dead = c->dead_edges;
+   unsigned saved_cur = c->cur_block;
+   c->blk_done = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   c->blk_live = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   c->dead_edges = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->blk_live[0] = true;
+   bool walk_ok = translate_walk(c, f, order, num_order, reachable);
+   c->blk_done = saved_done;
+   c->blk_live = saved_live;
+   c->dead_edges = saved_dead;
+   c->cur_block = saved_cur;
+   return walk_ok;
+}
+
+static bool
+translate_walk(struct air_ctx *c, const struct air_function *f, const unsigned *order,
+               unsigned num_order, const bool *reachable)
+{
+   for (unsigned oi = 0; oi < num_order; oi++) {
+      unsigned bi = order[oi];
+      const struct air_block *blk = &f->blocks[bi];
+      nir_block *nb = nir_block_of(c, blk);
+      c->b.cursor = nir_after_block(nb);
+      c->cur_block = bi;   /* step 19 */
+""", "bool walk_ok = translate_walk(")
+# mark edges after the terminator: insert right before `const struct air_inst *term = ...; switch (term->op) {`
+patch(a2n, """      const struct air_inst *term = blk->insts[blk->num_insts - 1];
+      switch (term->op) {
+      case AIR_OP_RET:
+""", """      const struct air_inst *term = blk->insts[blk->num_insts - 1];
+      {   /* step 19: which out-edges of this block can be taken */
+         c->blk_done[bi] = true;
+         if (c->blk_live[bi]) {
+            int taken = -1;   /* -1: every edge */
+            if (term->op == AIR_OP_BR && term->num_targets == 2 && term->targets[0] != term->targets[1]) {
+               struct air_val *cv = air_get(c, term->operands[0]);
+               if (cv && cv->kind == AIR_VAL_SSA && nir_src_is_const(nir_src_for_ssa(cv->def)))
+                  taken = nir_src_as_uint(nir_src_for_ssa(cv->def)) ? 0 : 1;
+            }
+            for (unsigned t = 0; t < term->num_targets; t++) {
+               if (!term->targets[t])
+                  continue;
+               if (taken < 0 || (int)t == taken) {
+                  c->blk_live[term->targets[t]->index] = true;
+               } else {
+                  uintptr_t key = ((uintptr_t)bi << 20 | term->targets[t]->index) + 1;
+                  _mesa_hash_table_insert(c->dead_edges, (void *)key, (void *)1);
+               }
+            }
+         }
+      }
+      switch (term->op) {
+      case AIR_OP_RET:
+""", "/* step 19: which out-edges of this block can be taken */")
+
+patch(a2n, "static bool translate_body(struct air_ctx *c);\n",
+      "static bool translate_body(struct air_ctx *c);\n"
+      "static bool translate_walk(struct air_ctx *c, const struct air_function *f, const unsigned *order,\n"
+      "                           unsigned num_order, const bool *reachable);   /* step 19 */\n",
+      "unsigned num_order, const bool *reachable);   /* step 19 */")
+
+# 20. air2nir (the host tool only): AIR2NIR_FC=<n> gives every function constant the value n instead of 0, so
+#     a census can translate the paths a pipeline that switches its features ON takes (QuartzCore's fixed_frag_*
+#     under fc_has_attachment_N = 1 and the like). Unset, nothing changes.
+a2t = os.path.join(air, "air2nir.c")
+_t = open(a2t).read()
+if "AIR2NIR_FC" not in _t:
+    _old = "mod->size, &fc);\n"
+    assert _t.count(_old) >= 3, "air2nir anchor"
+    _t = _t.replace(_old, _old + "   air2nir_fc_override(fc, num_fc);   /* step 20 */\n")
+    _t = _t.replace("mods[k].size, &fc);\n", "mods[k].size, &fc);\n      air2nir_fc_override(fc, num_fc);   /* step 20 */\n")
+    _i = _t.index("\nint\nmain(int argc") if "\nint\nmain(int argc" in _t else None
+    _helper = """
+/* step 20 */
+static void
+air2nir_fc_override(struct air_constant_value *fc, unsigned n)
+{
+   const char *e = getenv("AIR2NIR_FC");
+   if (!e)
+      return;
+   uint64_t v = strtoull(e, NULL, 0);
+   for (unsigned i = 0; i < n; i++)
+      fc[i].bits = v;
+}
+"""
+    # before the first function that calls it
+    _j = _t.index("air_module_function_constants(")
+    _k = _t.rfind("\nstatic ", 0, _j)
+    _t = _t[:_k] + "\n" + _helper + _t[_k:]
+    open(a2t, "w").write(_t)
+
 print("air integrated into", mesa)

@@ -16,6 +16,8 @@
  *   /tmp/kf CAPTURE
  */
 #include <stdarg.h>
+#include <stdint.h>
+uint64_t rwa_surface_sync(int surface_id);	/* kgsl_ios.c */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -485,6 +487,27 @@ static void sync_tests(void)
 	kgsl_ios_sync_stats(&calls, &bytes, &ns);
 	CHECK(calls == 3 && bytes == 3 * IMPORT_SIZE);
 	printf("  %llu CPU syncs, %llu bytes\n", (unsigned long long)calls, (unsigned long long)bytes);
+
+	/* boot #34 plan step 1: rwa_surface_sync (DrgMetal, an in-place IOSurface whose seed moved, or one the GPU
+	 * wrote) cleans that surface's import only; a second import of a surface shares the object and one free
+	 * leaves it imported (fd-kgsl's bo_from_dmabuf gives the extra count back that way) */
+	printf("rwa_surface_sync:\n");
+	nfl = 0;
+	CHECK(rwa_surface_sync(3) == IMPORT_SIZE);
+	CHECK(range_flushed(IMPORT_VA + 0x1000000, IMPORT_SIZE) && !range_touched(IMPORT_VA, IMPORT_SIZE));
+	CHECK(!range_touched(0x700000000ull, 0x200000));
+	nfl = 0;
+	CHECK(rwa_surface_sync(77) == 0 && rwa_surface_sync(0) == 0 && rwa_surface_sync(-1) == 0 && nfl == 0);
+	struct gpuobj_import i2b = { (uintptr_t)&s2, 4, 0x10001200, 3, 0 };
+	CHECK(kgsl_ioctl(fd, 0xc0200948, &i2b) == 0 && i2b.id == 9999);
+	struct gpuobj_free f2 = { 0, 0, 9999, 0, 0 };
+	CHECK(kgsl_ioctl(fd, 0x40200946, &f2) == 0);
+	nfl = 0;
+	CHECK(rwa_surface_sync(2) == IMPORT_SIZE && range_flushed(IMPORT_VA, IMPORT_SIZE));
+	CHECK(kgsl_ioctl(fd, 0x40200946, &f2) == 0);
+	nfl = 0;
+	CHECK(rwa_surface_sync(2) == 0 && nfl == 0);	/* freed: nothing left to clean */
+	printf("  ok\n");
 	CHECK(kgsl_close(fd) == 1);
 }
 

@@ -267,6 +267,20 @@ int kgsl_ios_surface_fd(uint32_t surface)
 	return -E_NOMEM;
 }
 
+/*
+ * An imported IOSurface the CPU wrote since the GPU last read it (its IOSurface seed moved: DrgMetal tracks
+ * that): clean+invalidate its lines through this process's mapping of it, so the GPU reads RAM that holds the
+ * writer's pixels. dc civac by address works on the physical line, so lines dirtied through another
+ * process's cached mapping of the same pages are cleaned too (DrgGPU::surfaceMap: other mappings keep their
+ * cache mode). Exported under the AIR layer's prefix because libDrgAir exports only rwa_* names.
+ * Returns the bytes cleaned (0: this process has not imported that surface).
+ */
+static uint64_t surface_sync(uint32_t surface);
+uint64_t rwa_surface_sync(int surface_id)
+{
+	return surface_id > 0 ? surface_sync((uint32_t)surface_id) : 0;
+}
+
 static int surface_of_fd(int fd, uint32_t *surface)
 {
 	for (int i = 0; i < NSURF; i++)
@@ -1184,3 +1198,23 @@ void kgsl_report(void)
 	kgsl_submit_report();
 }
 
+
+static uint64_t surface_sync(uint32_t surface)
+{
+	uint64_t n = 0;
+	for (int i = 0; i < NDEV; i++) {
+		struct kdev *d = &devs[i];
+		if (!d->used)
+			continue;
+		for (uint32_t k = 0; k < d->nobjs; k++) {
+			struct kobj *o = &d->objs[k];
+			if (o->live && o->imports && o->surface == surface) {
+				flush_range(o->va, o->size);
+				n += o->size;
+			}
+		}
+	}
+	if (n)
+		dsb_sy();
+	return n;
+}

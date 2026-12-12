@@ -233,8 +233,12 @@ mip_case(struct rwa_device *dev, const struct fmt *f, unsigned usage)
 }
 
 /* ---- 2. the celosia frame ------------------------------------------------------------- */
-#define TW 64
-#define TH 64
+/* frame size; CEL_BENCH=W,H,DRAWS,REPS (boot #33 follow-up) times REPS frames of DRAWS celosia draws at WxH
+ * (Mercury: 1125x2436, 6 draws a commit, ~660 ms GPU wait each on the phone) and prints each frame's
+ * submit and finish time, so the cost can be split by FD_MESA_DEBUG variants in a TWRP RAM run */
+static unsigned TW = 64, TH = 64, bench_draws = 1, bench_reps = 0;
+#include <time.h>
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 #define NV 4
 
 static struct rwa_buffer *
@@ -408,6 +412,39 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    check(rc == 0, "%s: rwa_render_draw: %s", tag, why);
    if (rc != 0)
       return 0;
+   if (bench_reps) {
+      struct rwa_texture_shape bs = cs;
+      bs.type = TYPE_2D; bs.sample_count = 1; bs.usage = USAGE_READ | USAGE_RT;
+      struct rwa_texture *bout = rwa_texture_create(dev, &bs, why, sizeof(why));
+      const unsigned z3[3] = { 0, 0, 0 }, sz3[3] = { TW, TH, 1 };
+      struct rwa_draw dn = d;
+      dn.clear_color = NULL; dn.clear_colors = NULL; dn.clear_color_mask = 0; dn.clear_depth = NULL;
+      struct rwa_depth_stencil_state dsa = dss;
+      dsa.depth_compare_function = 7;           /* Always: draws 2..N shade every pixel, as the first */
+      struct rwa_depth_stencil *dst2 = rwa_depth_stencil_create(dev, &dsa, why, sizeof(why));
+      if (dst2) dn.depth_stencil = dst2;
+      check(rwa_finish(dev, why, sizeof(why)) == 0, "%s: warm-up finish: %s", tag, why);
+      double tot_s = 0, tot_f = 0;
+      for (unsigned k = 0; k < bench_reps && bout; k++) {
+         double t0 = now_ms();
+         for (unsigned i = 0; i < bench_draws; i++) {
+            rc = rwa_render_draw(r, i ? &dn : &d, why, sizeof(why));
+            check(rc == 0, "%s: bench draw: %s", tag, why);
+         }
+         rc = rwa_texture_copy(bout, 0, 0, z3, color, 0, 0, z3, sz3, why, sizeof(why));
+         check(rc == 0, "%s: bench resolve: %s", tag, why);
+         double t1 = now_ms();
+         check(rwa_finish(dev, why, sizeof(why)) == 0, "%s: bench finish: %s", tag, why);
+         double t2 = now_ms();
+         printf("BENCH %s %ux%u draws %u: frame %u submit %.1f ms finish %.1f ms\n", tag, TW, TH, bench_draws, k, t1 - t0, t2 - t1);
+         if (k) { tot_s += t1 - t0; tot_f += t2 - t1; }
+      }
+      if (bench_reps > 1)
+         printf("BENCH %s %ux%u draws %u: average of %u (first excluded): submit %.1f ms, finish %.1f ms\n", tag, TW, TH,
+                bench_draws, bench_reps - 1, tot_s / (bench_reps - 1), tot_f / (bench_reps - 1));
+      if (bout) rwa_texture_destroy(bout);
+      if (dst2) rwa_depth_stencil_destroy(dst2);
+   }
 
    /* the drawable: a one-sample texture of the same format, a sentinel first, then the resolve
     * (or, one sample, the copy -endEncoding makes into it) */
@@ -419,7 +456,8 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    check(out != NULL, "%s: drawable: %s", tag, why);
    if (!out)
       return 0;
-   static uint8_t px[TW * TH * 8];
+   uint8_t *px = calloc((size_t)TW * TH, 8);
+   if (!px) return 0;
    const float sent[4] = { 0.25f, 0.5f, 0.75f, 0.375f };
    for (unsigned p = 0; p < TW * TH; p++)
       encode(cf, sent, px + p * cf->bytes);
@@ -429,7 +467,7 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    rc = rwa_texture_copy(out, 0, 0, zero, color, 0, 0, zero, size, why, sizeof(why));
    check(rc == 0, "%s: resolve (rwa_texture_copy): %s", tag, why);
    check(rwa_finish(dev, why, sizeof(why)) == 0, "%s: rwa_finish: %s", tag, why);
-   memset(px, 0, sizeof(px));
+   memset(px, 0, (size_t)TW * TH * 8);
    rc = rwa_texture_read(out, 0, 0, zero, size, px, 0, why, sizeof(why));
    check(rc == 0, "%s: read back: %s", tag, why);
    unsigned sentinel = 0, cleared = 0, drawn = 0, nonfinite = 0;
@@ -468,13 +506,291 @@ frame(struct rwa_device *dev, const void *vbc, size_t vsize, const void *fbc, si
    for (unsigned i = 0; i < TW * TH * cf->bytes; i++)
       h = (h ^ px[i]) * 1099511628211ull;
    printf("%s: drawable hash %016llx\n", tag, (unsigned long long)h);
+   free(px);
    rwa_render_destroy(r);
    return h;
+}
+
+/* CEL_FILL=W,H,LAYERS,REPS with argv[1] = fragpos.bc: what CoreAnimation's compositor needs from the GPU, measured
+ * without CoreAnimation. LAYERS full-screen quads of a trivial shader (fragPos) into one BGRA8 target, blended
+ * One / OneMinusSourceAlpha (CA's "sov", its usual layer blend) and then unblended, and LAYERS full-screen
+ * texture copies; each frame finished and timed. */
+static int
+fill_bench(const char *path, unsigned W, unsigned H, unsigned layers, unsigned reps)
+{
+   char why[WHY] = "";
+   FILE *fp = fopen(path, "rb");
+   if (!fp) { perror(path); return 1; }
+   fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+   void *bc = malloc(n);
+   if (!bc || fread(bc, 1, n, fp) != (size_t)n) { fclose(fp); return 1; }
+   fclose(fp);
+   struct rwa_device *dev = rwa_device_open(why, sizeof(why));
+   if (!dev) { printf("rwa_device_open: %s\n", why); return 1; }
+   printf("fill: device is \"%s\"\n", rwa_device_name(dev));
+   const struct rwa_texture_shape ts = {
+      .pixel_format = 80, .type = TYPE_2D, .width = W, .height = H, .depth = 1, .array_length = 1,
+      .mip_levels = 1, .sample_count = 1, .usage = USAGE_READ | USAGE_RT,
+   };
+   struct rwa_texture *t = rwa_texture_create(dev, &ts, why, sizeof(why));
+   struct rwa_texture *src = rwa_texture_create(dev, &ts, why, sizeof(why));
+   if (!t || !src) { printf("targets: %s\n", why); return 1; }
+   const float clear[4] = { 0, 0, 0, 1 };
+   for (int blend = 1; blend >= 0; blend--) {
+      struct rwa_render_shape shape = { .color_count = 1, .sample_count = 1 };
+      shape.color_format[0] = 80;
+      if (blend) {
+         shape.color_blend[0] = (struct rwa_color_blend){ .blending_enabled = 1,
+            .source_rgb_blend_factor = 1, .destination_rgb_blend_factor = 5,
+            .source_alpha_blend_factor = 1, .destination_alpha_blend_factor = 5, .write_mask = 0xf };
+         shape.color_blend_count = 1;
+      }
+      struct rwa_render_info info = { 0 };
+      struct rwa_render *r = rwa_render_create(dev, NULL, 0, NULL, bc, n, "fragPos", &shape, &info, why, sizeof(why));
+      if (!r) { printf("fill: rwa_render_create: %s\n", why); return 1; }
+      struct rwa_buffer *fb[16] = { 0 };
+      for (unsigned i = 0; i < info.fragment_buffers && i < 16; i++) {
+         fb[i] = rwa_buffer_create(dev, 48, why, sizeof(why));
+         if (fb[i]) memset(rwa_buffer_map(fb[i]), 0x40, 48);
+      }
+      struct rwa_texture *colors[1] = { t };
+      struct rwa_draw d = {
+         .color = colors, .color_count = 1, .clear_color = clear,
+         .fragment = { .buffers = fb, .buffer_count = info.fragment_buffers < 16 ? info.fragment_buffers : 16 },
+         .primitive = 4, .vertex_start = 0, .vertex_count = 4, .instance_count = 1, .deferred = 1,
+      };
+      double tot = 0;
+      for (unsigned k = 0; k <= reps; k++) {
+         double t0 = now_ms();
+         for (unsigned i = 0; i < layers; i++) {
+            d.clear_color = i ? NULL : clear;
+            if (rwa_render_draw(r, &d, why, sizeof(why)) != 0) { printf("fill draw: %s\n", why); return 1; }
+         }
+         if (rwa_finish(dev, why, sizeof(why)) != 0) { printf("fill finish: %s\n", why); return 1; }
+         double ms = now_ms() - t0;
+         if (k) tot += ms;
+      }
+      printf("FILL %ux%u %u layers %s: %.1f ms a frame (average of %u)\n", W, H, layers,
+             blend ? "blended One/OneMinusSrcAlpha" : "opaque", tot / reps, reps);
+      rwa_render_destroy(r);
+   }
+   const unsigned z3[3] = { 0, 0, 0 }, sz3[3] = { W, H, 1 };
+   double tot = 0;
+   for (unsigned k = 0; k <= reps; k++) {
+      double t0 = now_ms();
+      for (unsigned i = 0; i < layers; i++)
+         if (rwa_texture_copy(t, 0, 0, z3, src, 0, 0, z3, sz3, why, sizeof(why)) != 0) { printf("copy: %s\n", why); return 1; }
+      if (rwa_finish(dev, why, sizeof(why)) != 0) { printf("copy finish: %s\n", why); return 1; }
+      if (k) tot += now_ms() - t0;
+   }
+   printf("FILL %ux%u %u full-screen texture copies: %.1f ms a frame (average of %u)\n", W, H, layers, tot / reps, reps);
+   /* the check that the quads drew: the last opaque frame's centre pixel is not the clear */
+   uint8_t px[4] = { 0 };
+   const unsigned c3[3] = { W / 2, H / 2, 0 }, one[3] = { 1, 1, 1 };
+   if (rwa_texture_read(t, 0, 0, c3, one, px, 0, why, sizeof(why)) == 0)
+      printf("FILL centre pixel after the copies: %02x %02x %02x %02x\n", px[0], px[1], px[2], px[3]);
+   rwa_texture_destroy(t);
+   rwa_texture_destroy(src);
+   rwa_device_close(dev);
+   return 0;
+}
+
+/*
+ * Boot #34 plan step 1, the TWRP stand-in for an IOSurface imported in place: an ION buffer (a dma-buf,
+ * uncached) is what rwa_texture_from_surface is handed where iOS hands it an IOSurface ID, through freedreno's
+ * dma-buf import and fd-kgsl's GPUOBJ_IMPORT. Checks that the GPU reads the buffer's own pages and that what it
+ * draws lands in them (byte for byte the same frame as an ordinary texture), and times a blended full-screen
+ * layer into the import against the old copy-in + write-back. CEL_IMPORT=W,H,REPS, argv[1] = fragpos.bc.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static int
+ion_buffer(size_t len, int *out_fd)
+{
+   int ion = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+   if (ion < 0) { perror("/dev/ion"); return -1; }
+   /* legacy ION (msm 4.4/4.9): ALLOC gives a handle, SHARE a dma-buf fd. System heap, id 25 on msm. */
+   struct { size_t len, align; unsigned heap_id_mask, flags; int handle; } a = {
+      .len = len, .align = 4096, .heap_id_mask = 1u << 25, .flags = 0 };
+   struct { int handle, fd; } sh = { 0, -1 };
+   unsigned long alloc_req = _IOWR('I', 0, a), share_req = _IOWR('I', 4, sh);
+   if (ioctl(ion, alloc_req, &a) == 0) {
+      sh.handle = a.handle;
+      if (ioctl(ion, share_req, &sh) != 0) { perror("ION_IOC_SHARE"); close(ion); return -1; }
+      printf("IMPORT ion (legacy): handle %d -> dma-buf fd %d, %zu bytes\n", a.handle, sh.fd, len);
+      *out_fd = sh.fd;
+      return ion;
+   }
+   int e = errno;
+   /* ION since 4.12: ALLOC gives the fd directly */
+   struct { uint64_t len; unsigned heap_id_mask, flags, fd, unused; } n = {
+      .len = len, .heap_id_mask = 1u << 25, .flags = 0 };
+   if (ioctl(ion, _IOWR('I', 0, n), &n) == 0) {
+      printf("IMPORT ion (4.12+): dma-buf fd %u, %zu bytes\n", n.fd, len);
+      *out_fd = (int)n.fd;
+      return ion;
+   }
+   printf("IMPORT ion alloc failed: legacy %s, new %s\n", strerror(e), strerror(errno));
+   close(ion);
+   return -1;
+}
+
+static uint64_t
+fnv(const uint8_t *p, unsigned W, unsigned H, size_t pitch)
+{
+   uint64_t h = 1469598103934665603ull;
+   for (unsigned y = 0; y < H; y++)
+      for (unsigned x = 0; x < W * 4; x++)
+         h = (h ^ p[y * pitch + x]) * 1099511628211ull;
+   return h;
+}
+
+static int
+import_test(const char *path, unsigned W, unsigned H, unsigned reps)
+{
+   char why[WHY] = "";
+   FILE *fp = fopen(path, "rb");
+   if (!fp) { perror(path); return 1; }
+   fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+   void *bc = malloc(n);
+   if (!bc || fread(bc, 1, n, fp) != (size_t)n) { fclose(fp); return 1; }
+   fclose(fp);
+   size_t pitch = ((size_t)W * 4 + 255) & ~(size_t)255;   /* a5xx: 64 texels (the phone's surfaces: 4608 at 1125) */
+   size_t len = (pitch * H + 4095) & ~(size_t)4095;
+   int fd = -1, ion = ion_buffer(len, &fd);
+   if (ion < 0) return 1;
+   uint8_t *cpu = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (cpu == MAP_FAILED) { perror("mmap dma-buf"); return 1; }
+   for (size_t i = 0; i < len; i += 4) { cpu[i] = 0xc0; cpu[i + 1] = 0x40; cpu[i + 2] = 0x20; cpu[i + 3] = 0xff; }
+
+   struct rwa_device *dev = rwa_device_open(why, sizeof(why));
+   if (!dev) { printf("rwa_device_open: %s\n", why); return 1; }
+   printf("IMPORT device \"%s\", %ux%u, %zu bytes a row\n", rwa_device_name(dev), W, H, pitch);
+   const struct rwa_texture_shape ts = {
+      .pixel_format = 80, .type = TYPE_2D, .width = W, .height = H, .depth = 1, .array_length = 1,
+      .mip_levels = 1, .sample_count = 1, .usage = USAGE_READ | USAGE_RT,
+   };
+   double t0 = now_ms();
+   struct rwa_texture *imp = rwa_texture_from_surface(dev, &ts, fd, 0, (unsigned)pitch, why, sizeof(why));
+   if (!imp) { printf("IMPORT FAIL rwa_texture_from_surface: %s\n", why); return 1; }
+   printf("IMPORT texture made in %.2f ms\n", now_ms() - t0);
+   struct rwa_texture *own = rwa_texture_create(dev, &ts, why, sizeof(why));
+   if (!own) { printf("own: %s\n", why); return 1; }
+   uint8_t *host = malloc((size_t)W * H * 4);
+   const unsigned z3[3] = { 0, 0, 0 }, sz3[3] = { W, H, 1 };
+
+   /* 1. the GPU reads the buffer's pages: import -> own (a GPU copy), own read back */
+   if (rwa_texture_copy(own, 0, 0, z3, imp, 0, 0, z3, sz3, why, sizeof(why)) != 0 ||
+       rwa_finish(dev, why, sizeof(why)) != 0 ||
+       rwa_texture_read(own, 0, 0, z3, sz3, host, 0, why, sizeof(why)) != 0) {
+      printf("IMPORT FAIL read path: %s\n", why); return 1;
+   }
+   unsigned bad = 0;
+   for (size_t i = 0; i < (size_t)W * H; i++)
+      bad += !(host[4 * i] == 0xc0 && host[4 * i + 1] == 0x40 && host[4 * i + 2] == 0x20 && host[4 * i + 3] == 0xff);
+   printf("IMPORT %s GPU read of the buffer: %u of %u pixels differ from what the CPU wrote\n",
+          bad ? "FAIL" : "PASS", bad, W * H);
+   int fails = bad != 0;
+
+   /* 2. the GPU writes the buffer's pages: the same opaque fragPos frame into both, compared byte for byte */
+   struct rwa_render_shape shape = { .color_count = 1, .sample_count = 1 };
+   shape.color_format[0] = 80;
+   struct rwa_render_info info = { 0 };
+   struct rwa_render *r = rwa_render_create(dev, NULL, 0, NULL, bc, n, "fragPos", &shape, &info, why, sizeof(why));
+   if (!r) { printf("rwa_render_create: %s\n", why); return 1; }
+   struct rwa_buffer *fb[16] = { 0 };
+   for (unsigned i = 0; i < info.fragment_buffers && i < 16; i++) {
+      fb[i] = rwa_buffer_create(dev, 48, why, sizeof(why));
+      if (fb[i]) memset(rwa_buffer_map(fb[i]), 0x40, 48);
+   }
+   const float clear[4] = { 0, 0, 0, 1 };
+   struct rwa_texture *colors[1] = { imp };
+   struct rwa_draw d = {
+      .color = colors, .color_count = 1, .clear_color = clear,
+      .fragment = { .buffers = fb, .buffer_count = info.fragment_buffers < 16 ? info.fragment_buffers : 16 },
+      .primitive = 4, .vertex_start = 0, .vertex_count = 4, .instance_count = 1, .deferred = 1,
+   };
+   for (int k = 0; k < 2; k++) {
+      colors[0] = k ? own : imp;
+      if (rwa_render_draw(r, &d, why, sizeof(why)) != 0 || rwa_finish(dev, why, sizeof(why)) != 0) {
+         printf("IMPORT FAIL draw: %s\n", why); return 1;
+      }
+   }
+   if (rwa_texture_read(own, 0, 0, z3, sz3, host, 0, why, sizeof(why)) != 0) { printf("read: %s\n", why); return 1; }
+   uint64_t h_own = fnv(host, W, H, (size_t)W * 4), h_imp = fnv(cpu, W, H, pitch);
+   bool unchanged = cpu[(H / 2) * pitch + (W / 2) * 4] == 0xc0 && cpu[(H / 2) * pitch + (W / 2) * 4 + 1] == 0x40;
+   printf("IMPORT %s GPU write into the buffer: frame %016llx in the buffer's pages, %016llx in an ordinary texture"
+          "%s; centre %02x %02x %02x %02x\n", h_own == h_imp && !unchanged ? "PASS" : "FAIL",
+          (unsigned long long)h_imp, (unsigned long long)h_own, unchanged ? " (buffer unchanged)" : "",
+          cpu[(H / 2) * pitch + (W / 2) * 4], cpu[(H / 2) * pitch + (W / 2) * 4 + 1],
+          cpu[(H / 2) * pitch + (W / 2) * 4 + 2], cpu[(H / 2) * pitch + (W / 2) * 4 + 3]);
+   fails += !(h_own == h_imp && !unchanged);
+   rwa_render_destroy(r);
+
+   /* 3. cost: one blended full-screen layer into each, and the old copy-in + write-back of a whole surface */
+   shape.color_blend[0] = (struct rwa_color_blend){ .blending_enabled = 1, .source_rgb_blend_factor = 1,
+      .destination_rgb_blend_factor = 5, .source_alpha_blend_factor = 1, .destination_alpha_blend_factor = 5,
+      .write_mask = 0xf };
+   shape.color_blend_count = 1;
+   r = rwa_render_create(dev, NULL, 0, NULL, bc, n, "fragPos", &shape, &info, why, sizeof(why));
+   if (!r) { printf("rwa_render_create: %s\n", why); return 1; }
+   d.clear_color = NULL;
+   for (int k = 0; k < 2; k++) {
+      colors[0] = k ? own : imp;
+      double tot = 0;
+      for (unsigned i = 0; i <= reps; i++) {
+         double a = now_ms();
+         if (rwa_render_draw(r, &d, why, sizeof(why)) != 0 || rwa_finish(dev, why, sizeof(why)) != 0) {
+            printf("blend draw: %s\n", why); return 1;
+         }
+         if (i) tot += now_ms() - a;
+      }
+      printf("IMPORT blended full-screen layer into %s: %.2f ms (average of %u)\n",
+             k ? "an ordinary texture" : "the imported buffer", tot / reps, reps);
+   }
+   rwa_render_destroy(r);
+   double tin = 0, tout = 0;
+   for (unsigned i = 0; i <= reps; i++) {
+      double a = now_ms();
+      if (rwa_texture_write(own, 0, 0, z3, sz3, cpu, (unsigned)pitch, why, sizeof(why)) != 0 ||
+          rwa_finish(dev, why, sizeof(why)) != 0) { printf("write: %s\n", why); return 1; }
+      double b = now_ms();
+      if (rwa_texture_read(own, 0, 0, z3, sz3, host, 0, why, sizeof(why)) != 0) { printf("read: %s\n", why); return 1; }
+      double c = now_ms();
+      if (i) { tin += b - a; tout += c - b; }
+   }
+   printf("IMPORT old copy path for the same surface: copy-in %.2f ms + write-back %.2f ms (average of %u)\n",
+          tin / reps, tout / reps, reps);
+   rwa_texture_destroy(imp);
+   rwa_texture_destroy(own);
+   rwa_device_close(dev);
+   munmap(cpu, len);
+   close(fd);
+   close(ion);
+   printf("IMPORT RESULT %s\n", fails ? "FAIL" : "PASS");
+   return fails ? 1 : 0;
 }
 
 int
 main(int argc, char **argv)
 {
+   const char *ie = getenv("CEL_IMPORT");
+   if (ie && argc > 1) {
+      unsigned W, H, R;
+      if (sscanf(ie, "%u,%u,%u", &W, &H, &R) != 3) { fprintf(stderr, "CEL_IMPORT=W,H,REPS\n"); return 2; }
+      return import_test(argv[1], W, H, R);
+   }
+   const char *fe = getenv("CEL_FILL");
+   if (fe && argc > 1) {
+      unsigned W, H, L, R;
+      if (sscanf(fe, "%u,%u,%u,%u", &W, &H, &L, &R) != 4) { fprintf(stderr, "CEL_FILL=W,H,LAYERS,REPS\n"); return 2; }
+      setenv("RWA_SOFTWARE", "1", 0);
+      return fill_bench(argv[1], W, H, L, R);
+   }
    if (argc < 2) {
       fprintf(stderr, "usage: %s DEFAULT.metallib [COLOR_FORMATS] [SAMPLE_COUNTS]\n", argv[0]);
       return 2;
@@ -540,6 +856,11 @@ main(int argc, char **argv)
    for (const char *a = argc > 3 ? argv[3] : "4,1"; a && *a && nsam < 4; a = strchr(a, ',') ? strchr(a, ',') + 1 : NULL)
       sams[nsam++] = (unsigned)strtoul(a, NULL, 0);
 
+   const char *be = getenv("CEL_BENCH");
+   if (be && sscanf(be, "%u,%u,%u,%u", &TW, &TH, &bench_draws, &bench_reps) != 4) {
+      fprintf(stderr, "CEL_BENCH=W,H,DRAWS,REPS\n");
+      return 2;
+   }
    setenv("RWA_SOFTWARE", "1", 0);
    char why[WHY] = "";
    struct rwa_device *dev = rwa_device_open(why, sizeof(why));
@@ -570,6 +891,10 @@ main(int argc, char **argv)
       }
       for (unsigned s = 0; s < nsam; s++) {
          uint64_t h[2][2];
+         if (bench_reps) {
+            frame(dev, vbc, vsize, fbc, fsize, cf, sams[s], 0, 1, tex);
+            continue;
+         }
          for (unsigned sec = 0; sec < 2; sec++)
             for (unsigned bi = 0; bi < 2; bi++)
                h[sec][bi] = frame(dev, vbc, vsize, fbc, fsize, cf, sams[s], sec, bi, tex);
