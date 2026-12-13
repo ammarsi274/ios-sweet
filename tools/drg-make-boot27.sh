@@ -4,7 +4,7 @@
 # boot-args = #65's (all handled by the ported series), shim = #65's build (hardware tests off).
 #   drg-make-boot27.sh KERNEL [N]   (N = build number, default 1; #2 = 256-byte random-seed)
 # DRG_SILVER=1: a 4 KB-page kernel (patch 0944) on all 8 cores: ADT --cpus8 (Silver CPU0 first), cpus=8, and the
-# shim built with DRG_BOOT_SILVER (XNU starts on Silver CPU0, no Gold handoff).
+# shim built with DRG_BOOT_SILVER (XNU starts on Silver CPU0, no Gold handoff). DRG_XARGS: boot-args appended.
 set -euo pipefail
 REPO=/mnt/f/Nokia-HackiOs/ios-sweet
 OUT=$REPO/shim/out-drg
@@ -28,6 +28,7 @@ if [ "$SILVER" = 1 ]; then
 else
 	ADT_CPUS=; SHIM_SILVER=
 fi
+[ -n "${DRG_XARGS:-}" ] && CMD="$CMD $DRG_XARGS"   # extra boot-args (#21: vm_compression_limit for the 4 KB kernel)
 echo "boot-args: $CMD"
 python3 $REPO/tools/mkadt.py $W/adt.bin --board drg --ios27 $ADT_CPUS
 python3 $REPO/tools/mkadt.py $W/adt-dump.bin --board drg --ios27 --dump | grep -E "^  (compatible|model|target)"

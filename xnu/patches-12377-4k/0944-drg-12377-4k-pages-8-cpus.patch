@@ -26,6 +26,13 @@ Found in QEMU (cortex-a53 x4, CI run 49041533591's 4 KB kernel; logs/b39):
   Darwin banner, pmap_startup, vm_page_bootstrap.
 - zalloc.c: macOS reserves 128 GB of kernel VA for zones; the small layout has ~46 GB ("kmem_range_init ...
   failing for claim zones, hole 0xb7d9e0000 < size 0x2000000000") -> the iOS sizes (24 GB VA, 8 GB max).
+Found in QEMU with CI run 49045916674 (0944 v2):
+- vm_compressor.c: macOS sizes the compressor pool at 16 x max_mem (52 GB of VA; "claim compressor, hole
+  0x50b790000 < size 0xd04140000") -> max_mem, the iOS size. Tested with boot-arg vm_compression_limit=212992.
+- pmap.c: the commpage text page goes at a random 4 KB slot; with 16 KB VM pages on 4 KB tables (PAGE_RATIO 4) a
+  PTE write must start a group of 4 ("write_pte_fast: PTE write is unaligned") -> a 16 KB-aligned slot.
+  Tested as "lsl w27, w0, #14" for "#12" in a QEMU copy: 4/4 Cortex-A53 up, SGI1 verified, IOKit, AMFI,
+  Sandbox, framebuffer, BSD and networking, then waits for the root disk (QEMU has none).
 
 diff --git a/iokit/Kernel/arm/DrgCPU.cpp b/iokit/Kernel/arm/DrgCPU.cpp
 index fd79dafca0f70db21fed7934c13faa4b0ee5181b..bf32b28f614f1e3438499f6459b6c77ad506fc39 100644
@@ -83,6 +90,20 @@ index e34bd19cd1bf977a5c435e00c951892f69353f10..70656a85bd1df0d0b15dbae6d3cd1e77
  ifeq ($(ARM64_LARGE_MEMORY),1)
  	ARM64_EXTRA_BUILD_FLAGS += -DARM_LARGE_MEMORY=1
  else
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 37ff3a96defd71d6c487124f25145b8494b44ee8..d0b6e6fafb205dfc19f16e6dd0f2fecb8579531a 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11504,7 +11504,8 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 	vm_map_address_t commpage_text_va = 0;
+ 
+ 	do {
+-		int text_leaf_index = random() % num_ptes;
++		/* a PTE write covers PAGE_RATIO leaf entries: keep the slot VM-page aligned (patch 0944) */
++		int text_leaf_index = (random() % num_ptes) & ~(PAGE_RATIO - 1);
+ 
+ 		// Generate a VA for the commpage text within the same nesting block as
+ 		// the data comm page, with a new leaf index we've just generated.
 diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 index f9e841f85710050783fad019f2ad974316bdedf8..d73d1268764ff81febd8fc27d2c0dc4abd5b20a5 100644
 --- a/osfmk/arm/pmap/pmap.h
@@ -216,6 +237,23 @@ index 8d11b54eb16488ff58318912c8a87d6ea1c99898..6678afa7f49a77e9d143fb8f51d0cf3b
  #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
  #endif
  
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 147488f36ea49f222b3b2d52a1a68c2158b2400f..4c20cc6565e0e75aa22d910de47ac5cfab679463 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -842,6 +842,12 @@ vm_compressor_set_size(void)
+ 			compressor_pool_size = 2ULL * max_mem;
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_DRG)
++	/* 4K pages (patch 0944): the 39-bit kernel VA has ~21 GB left here; size the pool like iOS */
++	if (vm_compression_limit == 0) {
++		compressor_pool_size = max_mem;
++	}
++#endif
+ 	/*
+ 	 * Cap the compressor pool size to a max of 192G
+ 	 */
 diff --git a/pexpert/pexpert/arm64/DRG.h b/pexpert/pexpert/arm64/DRG.h
 index d888c419e9ef88d53f3dcc253b92211afe492b4c..35c0d59052136a60cceaa03cb1e7ab28d68bf1e8 100644
 --- a/pexpert/pexpert/arm64/DRG.h
