@@ -17,6 +17,15 @@ Change (only for the 4 KB build; the 16 KB kernel is built without this patch):
   the first V=P L2 table still covers it.
 - DrgCPU: every Kryo 260 core (Silver 0x0-0x3, Gold 0x100-0x103); the boot core is whichever one the ADT names as
   running, not Gold 0x100.
+Found in QEMU (cortex-a53 x4, CI run 49041533591's 4 KB kernel; logs/b39):
+- pmap.h: 8 bootstrap table pages cover 2 GB with 4 KB pages; DRG maps 3.3 GB from 0xae000000 (4 V=P + 4 KVA L2
+  tables + 2 L1). The 9th table overwrote topology_info (gdb watchpoint) -> 16 pages for DRG.
+- arm_vm_init.c: the framebuffer alias at VM_MIN_KERNEL_ADDRESS + 32 MB assumed the large layout (an L1 table
+  there, one 32 MB L2 block). With the small layout it goes in the kernel's own L1 slot (link address's 1 GB slot
+  + 32 MB, below the empty prelink segment) as 32 MB of L2 blocks. QEMU with this (binary-patched test copy):
+  Darwin banner, pmap_startup, vm_page_bootstrap.
+- zalloc.c: macOS reserves 128 GB of kernel VA for zones; the small layout has ~46 GB ("kmem_range_init ...
+  failing for claim zones, hole 0xb7d9e0000 < size 0x2000000000") -> the iOS sizes (24 GB VA, 8 GB max).
 
 diff --git a/iokit/Kernel/arm/DrgCPU.cpp b/iokit/Kernel/arm/DrgCPU.cpp
 index fd79dafca0f70db21fed7934c13faa4b0ee5181b..bf32b28f614f1e3438499f6459b6c77ad506fc39 100644
@@ -74,6 +83,69 @@ index e34bd19cd1bf977a5c435e00c951892f69353f10..70656a85bd1df0d0b15dbae6d3cd1e77
  ifeq ($(ARM64_LARGE_MEMORY),1)
  	ARM64_EXTRA_BUILD_FLAGS += -DARM_LARGE_MEMORY=1
  else
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index f9e841f85710050783fad019f2ad974316bdedf8..d73d1268764ff81febd8fc27d2c0dc4abd5b20a5 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -115,6 +115,12 @@
+  * Upper limit on how many pages can be consumed by bootstrap page tables
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
++#elif defined(ARM64_BOARD_CONFIG_DRG)
++/*
++ * DRG with 4K pages (patch 0944): 3.3GB from 0xae000000 spans four 1GB L1 entries, so 2 L1 tables plus 4 V=P
++ * and 4 KVA L2 tables; 8 pages only cover 2GB.
++ */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index c059d2c839c68da1fc23da27fe288b6d65845ffa..3adfb2fe7d95594967dd778402d749bb4dc02e7a 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1826,22 +1826,34 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+  * Use the otherwise empty 32MB block above low globals and below gVirtBase
+  * for a Normal-NC framebuffer alias that survives bootstrap TTBR0 teardown.
+  */
++#if defined(ARM_LARGE_MEMORY)
+ #define DRG_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++#else
++/*
++ * Small layout (4K pages, patch 0944): nothing is mapped at VM_MIN_KERNEL_ADDRESS yet. Use the kernel's own
++ * L1 slot: link address's 1GB + 32MB, below the (empty) prelink segment and gVirtBase.
++ */
++#define DRG_EARLY_FB_VA ((VM_KERNEL_LINK_ADDRESS & ~ARM_TT_L1_OFFMASK) + 0x2000000ULL)
++#endif
++#define DRG_EARLY_FB_SIZE 0x2000000ULL
+ 
+ static void
+ drg_early_map_final(void)
+ {
+ 	const vm_map_address_t va = DRG_EARLY_FB_VA;
+-	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
++	assert(va + DRG_EARLY_FB_SIZE <= gVirtBase);
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+ 	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+-	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+-	assert(*slot == ARM_TTE_EMPTY);
+-	*slot = 0x9d400000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+-	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+-	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+-	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	/* one 32MB block with 16K pages, sixteen 2MB blocks with 4K */
++	for (vm_map_address_t off = 0; off < DRG_EARLY_FB_SIZE; off += ARM_TT_L2_SIZE) {
++		tt_entry_t *slot = &l2[((va + off) & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
++		assert(*slot == ARM_TTE_EMPTY);
++		*slot = (0x9d400000ULL + off) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	}
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ }
+ #endif
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index f733993d59c54925f0deac239fa9ac8f2e9330d8..969fc0931b355dbbc132507a6dd205b48249806c 100644
 --- a/osfmk/arm64/start.s
@@ -111,6 +183,23 @@ index f733993d59c54925f0deac239fa9ac8f2e9330d8..969fc0931b355dbbc132507a6dd205b4
  #endif
  
  	/* Ensure TTEs are visible */
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 9edf8c5c0c01702423f99ce25e64de1804079520..659e33c9e84c954ef9fb2a5b1a1472da55eb6613 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -167,10 +167,10 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAX_CHUNK_ALLOC_NUM        (10)
+ #endif /* ZSECURITY_CONFIG(SAD_FENG_SHUI) */
+ 
+-#if   XNU_PLATFORM_MacOSX
++#if   XNU_PLATFORM_MacOSX && !defined(ARM64_BOARD_CONFIG_DRG)
+ #define ZONE_MAP_MAX            (32ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+-#else
++#else   /* DRG with 4K pages (patch 0944): 39-bit kernel VA, iOS sizes */
+ #define ZONE_MAP_MAX            (8ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+ #endif
 diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
 index 8d11b54eb16488ff58318912c8a87d6ea1c99898..6678afa7f49a77e9d143fb8f51d0cf3b8b325a65 100644
 --- a/osfmk/mach/arm/vm_param.h

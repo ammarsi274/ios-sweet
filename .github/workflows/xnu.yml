@@ -21,6 +21,9 @@ on:
       xnu:
         description: 8796 (iOS 16 era, xnu/patches + overlay) or 12377 (iOS 27 port, xnu/patches-12377, macOS 26.5, Xcode 26.5; drg only)
         default: "8796"
+      pages:
+        description: 12377 only, JSON list of kernels to build (16k = Gold cores, 4k = all eight, xnu/patches-12377-4k)
+        default: '["16k","4k"]'
   push:
     # drg-port builds the Nokia 6.1 Plus kernel (board drg, see env below)
     branches: [main, drg-port]
@@ -78,7 +81,7 @@ jobs:
       matrix:
         # 12377: the 16 KB-page kernel (Gold cores) and, from the same tree plus xnu/patches-12377-4k, the 4 KB one
         # (all eight cores: the Silver Cortex-A53 has no 16 KB granule; boot #39)
-        pages: ${{ fromJSON(inputs.xnu == '12377' && '["16k","4k"]' || '["16k"]') }}
+        pages: ${{ fromJSON(inputs.xnu == '12377' && (inputs.pages || '["16k","4k"]') || '["16k"]') }}
     # macos-14 (the last image with Xcode 15) is retired. macos-15's oldest Xcode
     # is 16.0; its iig emits IORPC.kernelContent, which xnu-8796 lacks, so the
     # build takes Xcode 15.0.1's iig output from xnu/iig-xcode15 (tools/iig-pinned.sh)
